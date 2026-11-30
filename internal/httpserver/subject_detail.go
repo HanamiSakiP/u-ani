@@ -474,6 +474,110 @@ func handleKazumiComments(w http.ResponseWriter, r *http.Request, rawID string) 
 	writeJSON(w, http.StatusOK, normalizeCommentsPayload(payload))
 }
 
+func handleKazumiEpisodes(w http.ResponseWriter, r *http.Request, rawID string) {
+	subjectID, ok := parseSubjectIDParam(w, rawID)
+	if !ok {
+		return
+	}
+	episodes, err := bgmtv.FetchEpisodes(subjectID)
+	if err != nil {
+		if localOnlySectionRequest(r) {
+			writeJSON(w, http.StatusOK, map[string]any{"items": []any{}, "cached": false})
+			return
+		}
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	items := make([]map[string]any, 0, len(episodes))
+	for _, episode := range episodes {
+		items = append(items, map[string]any{
+			"id":       episode.ID,
+			"type":     episode.Type,
+			"name":     episode.Name,
+			"name_cn":  episode.NameCN,
+			"sort":     episode.Sort,
+			"episode":  episode.Number(),
+			"air_date": episode.AirDate,
+			"comment":  episode.Comment,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func handleKazumiEpisodeComments(w http.ResponseWriter, r *http.Request, rawID string) {
+	subjectID, ok := parseSubjectIDParam(w, rawID)
+	if !ok {
+		return
+	}
+	episode, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("episode")))
+	if episode <= 0 {
+		writeError(w, http.StatusBadRequest, "episode query is required (>=1)")
+		return
+	}
+	if localOnlySectionRequest(r) {
+		writeJSON(w, http.StatusOK, map[string]any{"episode": nil, "items": []any{}, "cached": false})
+		return
+	}
+	info, comments, err := bgmtv.FetchEpisodeComments(subjectID, episode)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	var episodePayload any
+	if info != nil {
+		episodePayload = map[string]any{
+			"id":       info.ID,
+			"type":     info.Type,
+			"name":     info.Name,
+			"name_cn":  info.NameCN,
+			"sort":     info.Sort,
+			"episode":  info.Number(),
+			"air_date": info.AirDate,
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"episode": episodePayload,
+		"items":   episodeCommentItems(comments),
+	})
+}
+
+func episodeCommentItems(comments []bgmtv.Comment) []map[string]any {
+	items := make([]map[string]any, 0, len(comments))
+	for _, item := range comments {
+		items = append(items, episodeCommentItem(item))
+	}
+	return items
+}
+
+func episodeCommentItem(item bgmtv.Comment) map[string]any {
+	content := strings.TrimSpace(item.Content)
+	if content == "" {
+		content = item.Comment
+	}
+	created := item.CreatedAt
+	if created <= 0 {
+		created = item.UpdatedAt
+	}
+	if created <= 0 {
+		created = item.Updated
+	}
+	replies := make([]map[string]any, 0, len(item.Replies))
+	for _, reply := range item.Replies {
+		replies = append(replies, episodeCommentItem(reply))
+	}
+	return map[string]any{
+		"user": map[string]any{
+			"id":       item.User.ID,
+			"username": item.User.Username,
+			"nickname": item.User.Nickname,
+			"cover":    commentAvatarURL(item.User.Avatar),
+		},
+		"content":    content,
+		"created_at": created,
+		"replies":    replies,
+	}
+}
+
 func enrichSubjectPayload(subjectID int, payload map[string]any) map[string]any {
 	if payload == nil {
 		payload = map[string]any{}
@@ -757,22 +861,41 @@ func adminBangumiCollection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		SubjectID int    `json:"subject_id"`
-		Type      int    `json:"type"`
-		Name      string `json:"name"`
+		SubjectID   int    `json:"subject_id"`
+		Type        int    `json:"type"`
+		Name        string `json:"name"`
+		Cover       string `json:"cover"`
+		UpdateDay   string `json:"update_day"`
+		DisplayName string `json:"display_name"`
 	}
 	if err := decodeBody(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// New subscriptions default to 在看 (watching), matching the 追番 list.
+	if body.Type == 0 {
+		body.Type = bgmtv.CollectionWatching
+	}
 	if err := controllers.SetBangumiCollection(body.SubjectID, body.Type); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if name := strings.TrimSpace(body.Name); name != "" {
-		_ = db.Conn.SaveBangumiLink(name, body.SubjectID)
+	localName := strings.TrimSpace(body.Name)
+	addError := ""
+	if localName != "" {
+		name, err := controllers.AddLocalSubscription(localName, body.SubjectID, body.Cover, body.UpdateDay, body.DisplayName)
+		if err != nil {
+			addError = err.Error()
+		} else {
+			localName = name
+			_ = db.Conn.SaveBangumiLink(localName, body.SubjectID)
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"subject_id": body.SubjectID, "type": body.Type})
+	payload := map[string]any{"subject_id": body.SubjectID, "type": body.Type, "local_name": localName}
+	if addError != "" {
+		payload["add_error"] = addError
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func handleKazumiSubjectRoute(w http.ResponseWriter, r *http.Request, rest string) {
@@ -790,6 +913,10 @@ func handleKazumiSubjectRoute(w http.ResponseWriter, r *http.Request, rest strin
 		handleKazumiRelations(w, r, parts[0])
 	case "comments":
 		handleKazumiComments(w, r, parts[0])
+	case "episodes":
+		handleKazumiEpisodes(w, r, parts[0])
+	case "episode-comments":
+		handleKazumiEpisodeComments(w, r, parts[0])
 	default:
 		writeError(w, http.StatusNotFound, "Not Found")
 	}

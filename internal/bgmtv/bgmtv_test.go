@@ -531,3 +531,89 @@ func TestSearchSubjectsReturnsCoverlessFallbackAfterGrace(t *testing.T) {
 		t.Fatalf("coverless fallback took %s, want fast return", elapsed)
 	}
 }
+
+func TestSeasonRange(t *testing.T) {
+	cases := []struct {
+		season string
+		start  string
+		end    string
+	}{
+		{"2026-1", "2025-12-01", "2026-03-01"},
+		{"2026-2", "2026-03-01", "2026-06-01"},
+		{"2026-3", "2026-06-01", "2026-09-01"},
+		{"2026-4", "2026-09-01", "2026-12-01"},
+	}
+	for _, tc := range cases {
+		start, end, err := SeasonRange(tc.season)
+		if err != nil {
+			t.Fatalf("SeasonRange(%q): %v", tc.season, err)
+		}
+		if start.Format("2006-01-02") != tc.start || end.Format("2006-01-02") != tc.end {
+			t.Fatalf("SeasonRange(%q) = %s..%s, want %s..%s", tc.season, start.Format("2006-01-02"), end.Format("2006-01-02"), tc.start, tc.end)
+		}
+	}
+	for _, season := range []string{"", "2026-0", "2026-5", "abc", "2026"} {
+		if _, _, err := SeasonRange(season); err == nil {
+			t.Fatalf("SeasonRange(%q) unexpectedly succeeded", season)
+		}
+	}
+}
+
+func TestFetchSeasonCalendar(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/search/subjects" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			t.Fatalf("method = %s, want POST", r.Method)
+		}
+		var body struct {
+			Filter struct {
+				AirDate []string `json:"air_date"`
+			} `json:"filter"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if len(body.Filter.AirDate) != 2 || body.Filter.AirDate[0] != ">=2025-09-01" || body.Filter.AirDate[1] != "<2025-12-01" {
+			t.Fatalf("air_date filter = %#v", body.Filter.AirDate)
+		}
+		data := []map[string]any{}
+		if r.URL.Query().Get("offset") == "0" {
+			data = append(data,
+				map[string]any{
+					"id": 1, "name": "Monday", "name_cn": "周一番剧", "date": "2025-10-06",
+					"images": map[string]string{"large": "https://example.com/1.jpg"},
+					"rating": map[string]any{"score": 8.2, "total": 120},
+				},
+				map[string]any{
+					"id": 2, "name": "Sunday", "name_cn": "周日番剧", "date": "2025-10-12",
+					"rating": map[string]any{"score": 7.1, "total": 30},
+				},
+			)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer server.Close()
+	oldBase := APIBase
+	APIBase = server.URL
+	defer func() { APIBase = oldBase }()
+
+	days, err := FetchSeasonCalendar("2025-4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(days) != 7 {
+		t.Fatalf("days = %d, want 7", len(days))
+	}
+	if len(days[0].Items) != 1 || days[0].Items[0].NameCN != "周一番剧" || days[0].Items[0].AirWeekday != 1 {
+		t.Fatalf("monday = %#v", days[0].Items)
+	}
+	if len(days[6].Items) != 1 || days[6].Items[0].NameCN != "周日番剧" || days[6].Items[0].AirWeekday != 7 {
+		t.Fatalf("sunday = %#v", days[6].Items)
+	}
+	if days[0].Items[0].Watchers != 120 {
+		t.Fatalf("watchers = %d, want 120", days[0].Items[0].Watchers)
+	}
+}

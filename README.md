@@ -311,7 +311,7 @@ uani kazumi download --rule AGE --name "葬送的芙莉莲" -e 1 --source "https
 
 前端已重写为内置的轻量单页应用，启动 HTTP 服务后直接访问 `/` 即可，无需安装或构建。界面已适配手机端：侧边栏抽屉、顶部操作区自动换行、卡片两列布局，详情弹窗和设置表单在窄屏下自动收敛为单列，并处理了刘海屏安全区域。主要功能：
 
-- **追番**：按 Bangumi 收藏状态筛选（全部 / 在看 / 想看 / 搁置 / 看过 / 抛弃）；**已缓存** 只显示 Kazumi Files 中确实有已完成视频的番剧；卡片显示实际已下载集数，点击 **开始观看** 直接播放本地剧集，不再先搜索在线来源；支持名称搜索、更新检查、添加 / 删除订阅、**更新追番完整信息**（概述 / 角色 / 关联 / 制作人员 / 吐槽文字缓存，图片仅缓存封面、角色和关联）、**追番信息本地导入 / 导出**（可选择仅 JSON，或导出含已缓存封面和番剧文字信息的 ZIP；导入时自动识别 JSON / ZIP）、**下载库导入 / 导出**（导出为 ZIP 压缩包，内含真实视频文件、已缓存封面和番剧信息；导入时会补全缺失的已下载追番条目）、**缓存本地导出 / 导入**（番剧详情与吐槽文字，以及 Kazumi 时间表 / 推荐缓存；不修改追番、订阅和已下载文件）；
+- **追番**：参考 KazumiWeb 的收藏页：顶部分类标签（全部 / 在看 / 想看 / 看过 / 搁置 / 抛弃 / 已缓存）与数量统计、即时搜索（支持别名和多关键词）、排序（最近更新 / 番剧名称 / 集数进度 / 已缓存集数）、卡片 / 列表布局切换，并可在列表或卡片上直接修改 Bangumi 追番状态；列表显示更新日、记录集数和已缓存集数，点击 **开始观看** 直接播放本地剧集，不再先搜索在线来源；**已缓存** 只显示 Kazumi Files 中确实有已完成视频的番剧；支持更新检查、添加 / 删除订阅、**更新追番完整信息**（概述 / 角色 / 关联 / 制作人员 / 吐槽文字缓存，图片仅缓存封面、角色和关联）、**追番信息本地导入 / 导出**（可选择仅 JSON，或导出含已缓存封面和番剧文字信息的 ZIP；导入时自动识别 JSON / ZIP）、**下载库导入 / 导出**（导出为 ZIP 压缩包，内含真实视频文件、已缓存封面和番剧信息；导入时会补全缺失的已下载追番条目）、**缓存本地导出 / 导入**（番剧详情与吐槽文字，以及 Kazumi 时间表 / 推荐缓存；不修改追番、订阅和已下载文件）；
 - **放送日历**：按星期展示当季番剧；
 - **Kazumi 时间表**：Bangumi 当季番剧放送时间表，可按星期切换，点击卡片查看详情；切换星期直接使用本地缓存；支持时间表 / 推荐缓存的单独 **导出 / 导入**（ZIP 压缩包，含已缓存封面和番剧文字信息）；
 - **Kazumi 推荐**：与原版一致的「热门番组 + 日常 / 原创 / 校园 / 搞笑 / 奇幻 / 百合 / 恋爱 / 悬疑 / 热血 / 后宫 / 机战 / 轻改 / 偶像 / 治愈 / 异世界」分类；搜索会查询 Bangumi 全站，返回后立即预加载结果封面，在线搜索不可用时回退本地时间表匹配并提示；**更新缓存**会同时预取所有分类，进入推荐页也会后台预热其余分类，之后切换分类无需等待网络；封面统一走图片代理并自动在加速模式与镜像之间快速切换；
@@ -326,7 +326,7 @@ uani kazumi download --rule AGE --name "葬送的芙莉莲" -e 1 --source "https
 - **关联**：关联条目，可继续点开查看；
 - **制作人员**：导演、脚本、原作等制作信息。
 
-「追番」和「放送日历」的卡片可以直接点开同一个详情弹窗；弹窗顶部提供「上一部 / 下一部」按钮，可在当前追番筛选结果或当前日历日内连续切换。时间表 / 推荐详情会自动预取相邻条目，更新缓存后上一部 / 下一部无需等待网络。本地视频播放器会显示「已缓存 N 集」，并列出可点击的本地剧集，点击即可切换播放。封面会下载到本地 `.cover`，详情数据首次读取后缓存到数据库，之后可离线预览。未自动匹配到 Bangumi 条目时，可在弹窗中手动输入 bgm.tv 条目 ID 或链接进行关联。已经订阅的番剧会在时间表 / 推荐 / 日历详情中自动识别，显示「订阅中」和「取消订阅」，不会再出现「添加订阅」。取消订阅时会同时清除该条目在 Bangumi 的收藏状态（想看 / 看过 / 在看 / 搁置 / 抛弃）；如果未配置 Access Token，则至少清除本地缓存并提示远程状态未清理。
+「追番」和「放送日历」的卡片可以直接点开同一个详情弹窗；弹窗顶部提供「上一部 / 下一部」按钮，可在当前追番筛选结果或当前日历日内连续切换。时间表 / 推荐详情会自动预取相邻条目，更新缓存后上一部 / 下一部无需等待网络。本地视频播放器会显示「已缓存 N 集」，并列出可点击的本地剧集，点击即可切换播放。播放页参考 KazumiWeb：宽屏时视频在左、选集 / 评论 / 弹幕面板在右，窄屏时上下排列；选集面板内可直接切换播放来源与线路，支持列表 / 网格视图切换；点击圆形下载图标会打开集数选择弹窗，可手动勾选或全选后批量下载；提供上一集 / 下一集、倍速、画面比例、全屏、画中画与重新解析控制，并支持空格、方向键、F、M、P 快捷键。在线播放会自动按 Bangumi 条目和集数匹配弹弹play 弹幕，在视频上以滚动 / 顶部 / 底部弹幕渲染；弹幕面板可开关弹幕、调整字号 / 不透明度 / 滚动时长，也可以手动搜索并切换弹幕源。播放器的「评论」面板会加载当前分集的 Bangumi 评论，支持切换分集、正序 / 倒序和显示回复。封面会下载到本地 `.cover`，详情数据首次读取后缓存到数据库，之后可离线预览。未自动匹配到 Bangumi 条目时，可在弹窗中手动输入 bgm.tv 条目 ID 或链接进行关联。已经订阅的番剧会在时间表 / 推荐 / 日历详情中自动识别，显示「订阅中」和「取消订阅」，不会再出现「添加订阅」。取消订阅时会同时清除该条目在 Bangumi 的收藏状态（想看 / 看过 / 在看 / 搁置 / 抛弃）；如果未配置 Access Token，则至少清除本地缓存并提示远程状态未清理。
 
 **本地播放器**：播放本地剧集时，播放器顶部会出现 **本地播放器** 按钮，点击后由 `uani http` 所在机器启动外部播放器（例如 mpv / VLC / PotPlayer / IINA）。默认会自动探测常见播放器；也可以显式配置：
 
@@ -457,7 +457,8 @@ uani cover
 
 - Web API：`/api/index/{index|old}`、`/api/player/<bangumi_id>`、`/api/calendar`
 - Kazumi 浏览 API：`/api/kazumi/timeline`、`/api/kazumi/recommend`、`/api/kazumi/recommend/all`、`/api/kazumi/subject/<id>`
-- 番剧详情 API：`/api/kazumi/lookup`、`/api/kazumi/subject/<id>/{characters|staff|relations|comments}`
+- 番剧详情 API：`/api/kazumi/lookup`、`/api/kazumi/subject/<id>/{characters|staff|relations|comments|episodes|episode-comments}`
+- 弹幕 API：`/api/danmaku?bangumiId=<id>&episode=<n>`（按 Bangumi ID 自动匹配）、`/api/danmaku/search`、`/api/danmaku/episodes`、`/api/danmaku/episode`（弹幕源手动切换）
 - 收藏状态 API：`GET /api/admin/bangumi/collection/<id>`、`POST /api/admin/bangumi/collection`、`POST /api/admin/bangumi/link`
 - 缓存导入 / 导出 API：`GET /api/admin/cache/export`、`POST /api/admin/cache/import`（别名：`/api/admin/bangumi/cache/{export|import}`、`/api/admin/kazumi/cache/{export|import}`）
 - 下载库导入 / 导出 API：`GET /api/admin/kazumi/downloads/export`、`POST /api/admin/kazumi/downloads/import`（ZIP：真实视频文件 + 已缓存封面 + 番剧信息 + 下载记录）
@@ -511,7 +512,11 @@ admin_token = "<random token>"
 serve_static_files = false
 disable_web = false
 disable_mcp = false
+# 弹幕（弹弹play 兼容接口）。留空使用官方接口和内置客户端凭证；
+# 也可指向自建代理，并通过 danmaku_app_id / danmaku_app_key 提供凭证。
 danmaku_api_url = ""
+danmaku_app_id = ""
+danmaku_app_key = ""
 
 [player]
 command = ""                         # 例如 "mpv --fullscreen {path}"；留空自动探测
@@ -552,6 +557,12 @@ last_sync = 0
 - `download`：`name` → `bangumi_name`，新增 `task_id`
 
 迁移后旧 `cover` 目录会重命名为 `.cover`。
+
+## 开源许可
+
+本项目基于 [GPL-3.0-only](LICENSE) 开源。
+
+`SPDX-License-Identifier: GPL-3.0-only`
 
 ## 测试
 

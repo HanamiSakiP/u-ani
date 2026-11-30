@@ -77,31 +77,33 @@ func followedItem(f *db.Followed, b *db.Bangumi) map[string]any {
 	kazumiEpisodes, kazumiPlayer := kazumiDownloadInfoForMeta(meta)
 	downloaded := len(kazumiEpisodes) > 0
 	return map[string]any{
-		"id":              b.ID,
-		"name":            b.Name,
-		"bangumi_name":    b.Name,
-		"subtitle_group":  nonNilStrings(b.SubtitleGroup),
-		"update_day":      b.UpdateDay,
-		"cover":           localCoverPath(b.Cover),
-		"status":          f.Status,
-		"episodes":        sortedEpisodes(f.Episodes),
-		"episode":         f.Episode(),
-		"updated_time":    f.UpdatedTime,
-		"subtitle":        nonNilStrings(f.Subtitle),
-		"include":         nonNilStrings(f.Include),
-		"exclude":         nonNilStrings(f.Exclude),
-		"regex":           f.Regex,
-		"season":          f.Season,
-		"episode_offset":  f.EpisodeOffset,
-		"display_name":    f.DisplayName,
-		"is_script":       f.IsScript,
-		"collection_type": meta.collection,
-		"aliases":         meta.aliases,
-		"custom_aliases":  meta.customAliases,
-		"cached":          downloaded || meta.cached,
-		"downloaded":      downloaded,
-		"kazumi_episodes": kazumiEpisodes,
-		"player":          kazumiPlayer,
+		"id":               b.ID,
+		"subject_id":       meta.subjectID,
+		"name":             b.Name,
+		"bangumi_name":     b.Name,
+		"subtitle_group":   nonNilStrings(b.SubtitleGroup),
+		"update_day":       b.UpdateDay,
+		"cover":            localCoverPath(b.Cover),
+		"status":           f.Status,
+		"episodes":         sortedEpisodes(f.Episodes),
+		"episode":          f.Episode(),
+		"updated_time":     f.UpdatedTime,
+		"subtitle":         nonNilStrings(f.Subtitle),
+		"include":          nonNilStrings(f.Include),
+		"exclude":          nonNilStrings(f.Exclude),
+		"regex":            f.Regex,
+		"season":           f.Season,
+		"episode_offset":   f.EpisodeOffset,
+		"display_name":     f.DisplayName,
+		"is_script":        f.IsScript,
+		"collection_type":  meta.collection,
+		"aliases":          meta.aliases,
+		"custom_aliases":   meta.customAliases,
+		"cached":           downloaded || meta.cached,
+		"downloaded":       downloaded,
+		"downloaded_count": len(kazumiEpisodes),
+		"kazumi_episodes":  kazumiEpisodes,
+		"player":           kazumiPlayer,
 	}
 }
 
@@ -218,9 +220,124 @@ func kazumiDownloadInfoForName(name string) ([]int, map[string]map[string]string
 	return episodes, player
 }
 
-func kazumiEpisodesForName(name string) []int {
-	episodes, _ := kazumiDownloadInfoForName(name)
-	return episodes
+// downloadedInfoForSubject resolves completed Kazumi downloads for a bgm.tv
+// subject. Matching uses the subject id and every known title/alias so a
+// Japanese title, a Chinese title, or a legacy download row without a subject
+// link all contribute to the same episode count.
+//
+// A short-lived in-memory index keeps large browse pages (the recommend page
+// returns all category caches at once) from running one SQL query per card.
+func downloadedInfoForSubject(subjectID int, names ...string) ([]int, map[string]map[string]string) {
+	player := map[string]map[string]string{}
+	if db.Conn == nil {
+		return []int{}, player
+	}
+	seen := map[string]bool{}
+	values := make([]string, 0, len(names))
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name != "" && !seen[name] {
+			seen[name] = true
+			values = append(values, name)
+		}
+	}
+
+	downloadedIndexMu.Lock()
+	if downloadedIndexCache.conn != db.Conn || downloadedIndexCache.bySubject == nil || time.Since(downloadedIndexCache.at) > 3*time.Second {
+		downloadedIndexCache = buildDownloadedIndexLocked()
+	}
+	merged := map[int]string{}
+	if subjectID > 0 {
+		for episode, path := range downloadedIndexCache.bySubject[subjectID] {
+			merged[episode] = path
+		}
+	}
+	for _, name := range values {
+		for episode, path := range downloadedIndexCache.byName[name] {
+			merged[episode] = path
+		}
+	}
+	downloadedIndexMu.Unlock()
+
+	episodes := make([]int, 0, len(merged))
+	for episode, path := range merged {
+		episodes = append(episodes, episode)
+		player[strconv.Itoa(episode)] = map[string]string{
+			"path": kazumiPlayerPath(path),
+			"kind": "kazumi",
+		}
+	}
+	sort.Ints(episodes)
+	return episodes, player
+}
+
+type downloadedEpisodeIndex struct {
+	at        time.Time
+	conn      *db.DB
+	bySubject map[int]map[int]string
+	byName    map[string]map[int]string
+}
+
+var (
+	downloadedIndexMu     sync.Mutex
+	downloadedIndexCache  downloadedEpisodeIndex
+	downloadedIndexRepair sync.Once
+)
+
+func buildDownloadedIndexLocked() downloadedEpisodeIndex {
+	// Link legacy downloads once so subject-id matches work for old files too.
+	downloadedIndexRepair.Do(controllers.RepairKazumiDownloadLinksOnce)
+	index := downloadedEpisodeIndex{
+		at:        time.Now(),
+		conn:      db.Conn,
+		bySubject: map[int]map[int]string{},
+		byName:    map[string]map[int]string{},
+	}
+	tasks, err := db.Conn.AllKazumiDownloads()
+	if err != nil {
+		return index
+	}
+	for _, task := range tasks {
+		if task.Status != db.KazumiDownloadDone || strings.TrimSpace(task.Path) == "" {
+			continue
+		}
+		if task.BangumiID > 0 {
+			if index.bySubject[task.BangumiID] == nil {
+				index.bySubject[task.BangumiID] = map[int]string{}
+			}
+			if _, exists := index.bySubject[task.BangumiID][task.Episode]; !exists {
+				index.bySubject[task.BangumiID][task.Episode] = task.Path
+			}
+		}
+		if name := strings.TrimSpace(task.Name); name != "" {
+			if index.byName[name] == nil {
+				index.byName[name] = map[int]string{}
+			}
+			if _, exists := index.byName[name][task.Episode]; !exists {
+				index.byName[name][task.Episode] = task.Path
+			}
+		}
+	}
+	return index
+}
+
+// applyDownloadedInfo adds the downloaded episode count to a card/detail
+// payload so 放送日历, Kazumi 时间表 and Kazumi 推荐 can all show the same badge.
+func applyDownloadedInfo(payload map[string]any, subjectID int, names ...string) {
+	if payload == nil {
+		return
+	}
+	episodes, _ := downloadedInfoForSubject(subjectID, names...)
+	if len(episodes) == 0 {
+		payload["downloaded"] = false
+		payload["downloaded_count"] = 0
+		payload["downloaded_episodes"] = []int{}
+		return
+	}
+	payload["downloaded"] = true
+	payload["downloaded_count"] = len(episodes)
+	payload["downloaded_episodes"] = episodes
+	payload["kazumi_episodes"] = episodes
 }
 
 func kazumiPlayerForName(name string) map[string]map[string]string {
@@ -329,6 +446,10 @@ func apiRouter(w http.ResponseWriter, r *http.Request) {
 		handleKazumiLookup(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "kazumi/subject/"):
 		handleKazumiSubjectRoute(w, r, strings.TrimPrefix(path, "kazumi/subject/"))
+	case r.Method == http.MethodGet && path == "danmaku":
+		apiDanmakuRouter(w, r, "")
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "danmaku/"):
+		apiDanmakuRouter(w, r, strings.TrimPrefix(path, "danmaku/"))
 	case strings.HasPrefix(path, "admin/"):
 		adminRouter(w, r, strings.TrimPrefix(path, "admin/"))
 	default:
@@ -342,7 +463,7 @@ func apiRouter(w http.ResponseWriter, r *http.Request) {
 func bangumiSummary(item map[string]any) map[string]any {
 	out := map[string]any{}
 	for _, key := range []string{
-		"id", "status", "episode", "cover", "bangumi_name", "updated_time",
+		"id", "subject_id", "status", "episode", "cover", "bangumi_name", "updated_time",
 		"display_name", "update_day", "episodes", "subtitle", "include",
 		"exclude", "regex", "season", "episode_offset", "is_script",
 		"collection_type", "aliases", "custom_aliases", "cached", "downloaded", "kazumi_episodes",
@@ -560,14 +681,16 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 				"episode":        nullableInt(item.Episode),
 				"subtitle_group": subtitleNames,
 			}
+			meta := itemMetaForName(item.Name)
+			kazumiEpisodes, _ := kazumiDownloadInfoForMeta(meta)
+			applyDownloadedInfo(entry, meta.subjectID, meta.names...)
 			if item.FollowedStatus != nil {
 				if followed, err := db.Conn.GetFollowed(item.Name); err == nil {
 					installedSet := map[int]bool{}
 					for ep := range followed.Episodes {
 						installedSet[ep] = true
 					}
-					kazumi := kazumiEpisodesForName(item.Name)
-					for _, ep := range kazumi {
+					for _, ep := range kazumiEpisodes {
 						installedSet[ep] = true
 					}
 					installed := make([]int, 0, len(installedSet))
@@ -582,10 +705,6 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 					entry["season"] = followed.Season
 					entry["episode_offset"] = followed.EpisodeOffset
 					entry["display_name"] = followed.DisplayName
-					if len(kazumi) > 0 {
-						entry["downloaded"] = true
-						entry["kazumi_episodes"] = kazumi
-					}
 				}
 			} else {
 				entry["followed"] = false

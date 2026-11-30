@@ -29,29 +29,60 @@
     route: "subscriptions",
     version: "uani",
     subscriptions: [],
-    subscriptionFilter: "all",
+    subscriptionFilter: ["all", "3", "1", "4", "2", "5", "cached"].includes(localStorage.getItem("uani_collect_type") || "")
+      ? localStorage.getItem("uani_collect_type")
+      : "all",
     subscriptionQuery: "",
+    subscriptionLayout: localStorage.getItem("uani_collect_layout") === "grid" ? "grid" : "list",
+    subscriptionSort: ["recent", "title", "episode", "downloaded"].includes(localStorage.getItem("uani_collect_sort") || "")
+      ? localStorage.getItem("uani_collect_sort")
+      : "recent",
     mirrors: [],
     activeMirror: "",
     mcp: {},
     settingsTab: "bangumi",
     calendar: {},
-    timeline: { days: [], day: "" },
-    recommend: { tag: "", query: "", subjects: [], cache: {}, categoriesLoaded: false },
+    timeline: {
+      days: [],
+      day: "",
+      season: "",
+      seasonCache: {},
+      sort: [1, 2, 3].includes(Number(localStorage.getItem("uani_timeline_sort"))) ? Number(localStorage.getItem("uani_timeline_sort")) : 3,
+      filterAbandoned: localStorage.getItem("uani_timeline_filter_abandoned") === "1",
+      filterWatched: localStorage.getItem("uani_timeline_filter_watched") === "1",
+      filterOnlyWatching: localStorage.getItem("uani_timeline_filter_watching") === "1",
+      visible: [],
+      loading: false,
+      error: "",
+      refreshing: "",
+      collectionsLoaded: false,
+    },
+    recommend: { tag: "", query: "", subjects: [], cache: {}, categoriesLoaded: false, exhausted: false, loadingMore: false, observer: null },
     files: { tab: "tasks", tasks: [], files: [], rules: [], catalog: [], catalogLoaded: false, settings: null, loaded: false, taskGroupOpen: {} },
     detail: { subjectId: 0, subject: null, local: null, name: "", tab: "overview", sections: {}, collectionType: 0, collectionLoaded: false, navItems: [], navIndex: -1 },
     watch: { name: "", loading: false, sources: [], selected: null, roads: [], error: "" },
     player: null,
     playerContext: null,
+    danmakuLayer: null,
+    danmakuLoadedFor: "",
+    danmakuSource: { step: 0, keyword: "", animes: [], anime: null, episodes: [] },
+    playerComments: { episode: 0, loaded: false, ascending: false, items: [], info: null, episodes: null, picker: false, loading: false },
+    episodeView: localStorage.getItem("uani_episode_view") === "grid" ? "grid" : "list",
+    downloadPicker: { roadIndex: 0 },
     image: { items: [], index: 0 },
     preloaded: [],
     timer: null,
   };
 
+  let playerKeyHandler = null;
+  let floatingMenu = null;
+  let danmakuSourceDialog = null;
+  let downloadPickerDialog = null;
+
   const routes = {
-    subscriptions: { title: "追番", subtitle: "按 Bangumi 收藏状态筛选，管理追番与播放", render: renderSubscriptions },
+    subscriptions: { title: "追番", subtitle: "收藏管理、搜索、排序与追番状态同步", render: renderSubscriptions },
     calendar: { title: "放送日历", subtitle: "本周新番更新时间表", render: renderCalendar },
-    timeline: { title: "Kazumi 时间表", subtitle: "Bangumi 当季番剧放送时间表", render: renderKazumiTimeline },
+    timeline: { title: "Kazumi 时间表", subtitle: "Bangumi 番剧放送时间表（支持往季）", render: renderKazumiTimeline },
     recommend: { title: "Kazumi 推荐", subtitle: "Bangumi 热门与高分番剧", render: renderKazumiRecommend },
     files: { title: "Kazumi Files", subtitle: "下载任务、媒体文件与规则文件", render: renderFiles },
     settings: { title: "设置", subtitle: "管理令牌、Bangumi 同步与运行信息", render: renderSettings },
@@ -178,6 +209,7 @@
     if (titleNode) titleNode.textContent = title;
     if (textNode) textNode.textContent = text || "";
     if (actions) {
+      actions.classList.remove("choice-actions");
       actions.innerHTML = action
         ? `<button class="btn ghost" type="button" id="notice-ok">关闭</button><button class="btn primary" type="button" data-action="${esc(action.action)}">${esc(action.label)}</button>`
         : `<button class="btn primary" id="notice-ok">知道了</button>`;
@@ -199,10 +231,56 @@
     if (titleNode) titleNode.textContent = title;
     if (textNode) textNode.textContent = text || "";
     if (actions) {
+      actions.classList.add("choice-actions");
       actions.innerHTML = choices.map((choice) => `<button class="btn ${choice.primary ? "primary" : "ghost"}" type="button" data-action="${esc(choice.action)}">${esc(choice.label)}</button>`).join("");
     }
     openDialog(noticeDialog);
   }
+
+  function closeFloatingMenu() {
+    if (floatingMenu) {
+      floatingMenu.remove();
+      floatingMenu = null;
+    }
+  }
+
+  // Small Material-style popover used by 追番 sorting and collection status.
+  function openFloatingMenu(anchor, items) {
+    closeFloatingMenu();
+    if (!anchor || !items || !items.length) return;
+    const menu = document.createElement("div");
+    menu.className = "popover-menu";
+    menu.innerHTML = items.map((item, index) => `
+      <button class="popover-item${item.active ? " active" : ""}${item.danger ? " danger" : ""}" type="button" data-menu-index="${index}">
+        <span>${esc(item.label)}</span><span class="popover-check">${item.active ? "✓" : ""}</span>
+      </button>`).join("");
+    document.body.appendChild(menu);
+    const rect = anchor.getBoundingClientRect();
+    const width = menu.offsetWidth || 180;
+    const height = menu.offsetHeight || 0;
+    const left = Math.min(window.innerWidth - width - 12, Math.max(12, rect.left));
+    let top = rect.bottom + 6;
+    if (top + height > window.innerHeight - 12) top = Math.max(12, rect.top - height - 6);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    menu.addEventListener("click", (event) => {
+      const node = event.target.closest("[data-menu-index]");
+      if (!node) return;
+      const item = items[Number(node.dataset.menuIndex)];
+      closeFloatingMenu();
+      if (item && typeof item.action === "function") item.action();
+    });
+    floatingMenu = menu;
+  }
+
+  document.addEventListener("click", (event) => {
+    if (!floatingMenu) return;
+    if (floatingMenu.contains(event.target)) return;
+    if (event.target.closest("[data-action='subscription-sort'],[data-action='subscription-status']")) return;
+    closeFloatingMenu();
+  }, true);
+  window.addEventListener("resize", closeFloatingMenu);
+  window.addEventListener("scroll", closeFloatingMenu, true);
 
   let loadingTimer = null;
   let loadingCloseTimer = null;
@@ -383,6 +461,12 @@
   });
 
   async function handleAction(action, target) {
+    if (action.startsWith("player-collection-")) {
+      const type = Number(action.slice("player-collection-".length));
+      closeDialog(noticeDialog);
+      await setPlayerCollection(type, document.querySelector(".heart-btn"));
+      return;
+    }
     switch (action) {
       case "refresh":
         closeDialog(modal);
@@ -472,9 +556,10 @@
             local: { name: item.name_cn || item.name || "", name_cn: item.name_cn, cover: item.cover || "", score: item.score, update_day: "" },
           }));
           navIndex = Number.isInteger(index) && index >= 0 ? index : navItems.findIndex((item) => item.subjectId === id);
-        } else if (state.route === "timeline" && Array.isArray(state.timeline.days)) {
-          const day = state.timeline.days.find((item) => item.weekday === state.timeline.day) || state.timeline.days[0];
-          const list = (day && day.items) || [];
+        } else if (state.route === "timeline" && (Array.isArray(state.timeline.visible) || Array.isArray(state.timeline.days))) {
+          const list = Array.isArray(state.timeline.visible) && state.timeline.visible.length
+            ? state.timeline.visible
+            : (((state.timeline.days.find((item) => item.weekday === state.timeline.day) || state.timeline.days[0]) || {}).items || []);
           navItems = list.map((item) => ({
             subjectId: Number(item.id),
             name: item.name_cn || item.name || "",
@@ -529,6 +614,37 @@
       case "watch-download-selected":
         await downloadWatchEpisodesBatch(Number(target.dataset.road), false);
         break;
+      case "player-download":
+        if (state.playerContext && state.playerContext.kind !== "online") {
+          await searchLocalDownloadSources();
+        } else {
+          openDownloadPicker(Number(target.dataset.road));
+        }
+        break;
+      case "player-add-subscription":
+        openPlayerCollectionMenu();
+        break;
+      case "download-picker-cancel":
+        if (downloadPickerDialog) closeDialog(downloadPickerDialog);
+        break;
+      case "download-picker-confirm":
+        await confirmDownloadPicker();
+        break;
+      case "episode-view": {
+        state.episodeView = target.dataset.view === "grid" ? "grid" : "list";
+        localStorage.setItem("uani_episode_view", state.episodeView);
+        refreshPlayerEpisodePanel();
+        break;
+      }
+      case "player-fit": {
+        const video = document.getElementById("player-video");
+        const fit = ["contain", "cover", "fill"].includes(target.dataset.fit) ? target.dataset.fit : "contain";
+        if (video) video.style.objectFit = fit;
+        savePlayerPrefs({ fit });
+        const group = target.closest(".player-fit-group");
+        if (group) $$("[data-action='player-fit']", group).forEach((node) => node.classList.toggle("active", node.dataset.fit === fit));
+        break;
+      }
       case "watch-select-road": {
         const road = Number(target.dataset.road);
         const checked = !!target.checked;
@@ -580,6 +696,89 @@
       case "player-online-source":
         await switchWatchSource(Number(target.dataset.index), { episodeIndex: Number(target.dataset.episode) });
         break;
+      case "player-tab": {
+        const panel = target.closest(".player-panel");
+        if (!panel) break;
+        const tab = target.dataset.tab || "episodes";
+        $$(".player-tab", panel).forEach((node) => {
+          const active = node.dataset.tab === tab;
+          node.classList.toggle("is-active", active);
+          node.setAttribute("aria-selected", String(active));
+        });
+        $$(".player-tab-panel", panel).forEach((node) => node.classList.toggle("hidden", node.dataset.panel !== tab));
+        if (tab === "comments") await ensurePlayerComments();
+        break;
+      }
+      case "danmaku-toggle": {
+        const layer = state.danmakuLayer;
+        if (!layer) break;
+        const enabled = !layer.config.enabled;
+        layer.setConfig({ enabled });
+        target.classList.toggle("on", enabled);
+        target.setAttribute("aria-pressed", String(enabled));
+        break;
+      }
+      case "danmaku-reload":
+        await loadPlayerDanmaku(state.playerContext, true);
+        break;
+      case "danmaku-source":
+        openDanmakuSourceDialog();
+        break;
+      case "danmaku-source-close":
+        if (danmakuSourceDialog) closeDialog(danmakuSourceDialog);
+        break;
+      case "danmaku-source-search":
+        await searchDanmakuSource();
+        break;
+      case "danmaku-source-anime":
+        await loadDanmakuSourceEpisodes(target.dataset.id, target.dataset.title);
+        break;
+      case "danmaku-source-episode":
+        await applyDanmakuSourceEpisode(target.dataset.id, target.dataset.title);
+        break;
+      case "danmaku-source-back": {
+        const data = state.danmakuSource;
+        data.step = Math.max(0, (Number(data.step) || 0) - 1);
+        renderDanmakuSourceDialog();
+        break;
+      }
+      case "comment-sort":
+        state.playerComments.ascending = !state.playerComments.ascending;
+        renderPlayerComments();
+        break;
+      case "comment-episode-picker":
+        await toggleCommentEpisodePicker();
+        break;
+      case "comment-episode":
+        await selectCommentEpisode(Number(target.dataset.episode));
+        break;
+      case "comment-refresh":
+        await ensurePlayerComments(true);
+        break;
+      case "player-prev":
+        await stepPlayer(-1);
+        break;
+      case "player-next":
+        await stepPlayer(1);
+        break;
+      case "player-locate": {
+        const row = modalBody.querySelector(".ep-row.is-current, .player-ep-row.is-current, .episode-item.is-current, .ep-tile.is-current");
+        if (row) row.scrollIntoView({ behavior: "smooth", block: "center" });
+        else toast("还没有开始播放", "warn");
+        break;
+      }
+      case "player-fullscreen":
+        await togglePlayerFullscreen();
+        break;
+      case "player-pip":
+        await togglePictureInPicture(document.getElementById("player-video"));
+        break;
+      case "player-reload": {
+        const context = state.playerContext;
+        if (!context || context.kind !== "online") break;
+        await playWatchEpisode(Number(context.roadIndex) || 0, Number(context.episodeIndex) || 0);
+        break;
+      }
       case "detail-back":
         cancelDetailLoad();
         closeDialog(modal);
@@ -595,10 +794,54 @@
         state.timeline.day = target.dataset.day || "";
         renderTimelineContent();
         break;
+      case "timeline-season-picker":
+        openTimelineSeasonPicker();
+        break;
+      case "timeline-season":
+        await selectTimelineSeason(target.dataset.season || "");
+        break;
+      case "timeline-options":
+        openTimelineOptions();
+        break;
+      case "timeline-sort": {
+        const value = Number(target.dataset.sort) || 3;
+        state.timeline.sort = value;
+        localStorage.setItem("uani_timeline_sort", String(value));
+        $$("#modal [data-action='timeline-sort']").forEach((chip) => {
+          const active = Number(chip.dataset.sort) === value;
+          chip.classList.toggle("active", active);
+          chip.textContent = `${active ? "✓ " : ""}${chip.dataset.label || ""}`;
+        });
+        renderTimelineContent();
+        break;
+      }
+      case "timeline-filter": {
+        const key = target.dataset.key || "";
+        if (!["filterAbandoned", "filterWatched", "filterOnlyWatching"].includes(key)) break;
+        state.timeline[key] = !state.timeline[key];
+        localStorage.setItem(`uani_timeline_${key === "filterAbandoned" ? "filter_abandoned" : key === "filterWatched" ? "filter_watched" : "filter_watching"}`, state.timeline[key] ? "1" : "0");
+        target.classList.toggle("on", state.timeline[key]);
+        target.setAttribute("aria-pressed", String(state.timeline[key]));
+        renderTimelineContent();
+        break;
+      }
+      case "timeline-clear-filters":
+        state.timeline.filterAbandoned = false;
+        state.timeline.filterWatched = false;
+        state.timeline.filterOnlyWatching = false;
+        localStorage.setItem("uani_timeline_filter_abandoned", "0");
+        localStorage.setItem("uani_timeline_filter_watched", "0");
+        localStorage.setItem("uani_timeline_filter_watching", "0");
+        renderTimelineContent();
+        break;
       case "recommend-tag":
         state.recommend.tag = target.dataset.tag || "";
+        state.recommend.exhausted = false;
         $$("#view [data-action='recommend-tag']").forEach((chip) => chip.classList.toggle("active", (chip.dataset.tag || "") === state.recommend.tag));
         await loadRecommendations(state.recommend.query || "", false);
+        break;
+      case "recommend-more":
+        await loadMoreRecommendations();
         break;
       case "delete-show":
         await deleteShow(target.dataset.name);
@@ -606,9 +849,13 @@
       case "play-episode":
         openDetailEpisode(target);
         break;
-      case "player-episode":
-        openPlayer(target.dataset.path, target.dataset.title, false, { ...(state.playerContext || {}), current: formatEpisodeNumber(target.dataset.episode || ""), currentPath: target.dataset.path || "" });
+      case "player-episode": {
+        const context = { ...(state.playerContext || {}), current: formatEpisodeNumber(target.dataset.episode || ""), currentPath: target.dataset.path || "" };
+        const entry = (context.episodes || []).find((item) => String(item.path) === String(context.currentPath));
+        context.episode = Number(target.dataset.episode) || (entry && entry.number) || 0;
+        openPlayer(target.dataset.path, target.dataset.title, false, context);
         break;
+      }
       case "play-local-player":
         await playLocalFile(target.dataset.path);
         break;
@@ -647,8 +894,48 @@
         break;
       case "subscription-filter":
         state.subscriptionFilter = target.dataset.type || "all";
+        localStorage.setItem("uani_collect_type", state.subscriptionFilter);
         updateSubscriptionFilterUI();
         break;
+      case "subscription-layout": {
+        const layout = target.dataset.layout === "grid" ? "grid" : "list";
+        state.subscriptionLayout = layout;
+        localStorage.setItem("uani_collect_layout", layout);
+        $$("#view [data-action='subscription-layout']").forEach((node) => {
+          node.classList.toggle("active", node.dataset.layout === layout);
+        });
+        renderSubscriptionBody();
+        break;
+      }
+      case "subscription-sort": {
+        const current = state.subscriptionSort || "recent";
+        openFloatingMenu(target, subscriptionSorts.map(([value, label]) => ({
+          label,
+          active: value === current,
+          action: () => {
+            state.subscriptionSort = value;
+            localStorage.setItem("uani_collect_sort", value);
+            const button = document.querySelector("#view [data-action='subscription-sort']");
+            if (button) button.textContent = `${label} ▾`;
+            renderSubscriptionBody();
+          },
+        })));
+        break;
+      }
+      case "subscription-status": {
+        const subjectId = Number(target.dataset.subject || 0);
+        if (!subjectId) {
+          toast("该追番没有关联 Bangumi 条目", "warn");
+          break;
+        }
+        const current = Number(target.dataset.type || 3);
+        openFloatingMenu(target, collectionTypes.map(([value, label]) => ({
+          label,
+          active: value === current,
+          action: () => changeSubscriptionStatus(subjectId, value),
+        })));
+        break;
+      }
       case "cancel-task":
         await cancelTask(target.dataset.id);
         break;
@@ -758,6 +1045,10 @@
     sidebar.classList.remove("open");
     document.body.classList.remove("sidebar-open");
     if (state.timer) { clearInterval(state.timer); state.timer = null; }
+    if (state.recommend.observer) {
+      try { state.recommend.observer.disconnect(); } catch (_) {}
+      state.recommend.observer = null;
+    }
     view.classList.remove("route-switching");
     // Yield so navigation highlight updates paint before rendering.
     if (!force) await new Promise((resolve) => requestAnimationFrame(() => resolve()));
@@ -782,6 +1073,13 @@
     ["2", "看过"],
     ["5", "抛弃"],
   ];
+  const collectTabs = [...followStatuses, ["cached", "已缓存"]];
+  const subscriptionSorts = [
+    ["recent", "最近更新"],
+    ["title", "番剧名称"],
+    ["episode", "集数进度"],
+    ["downloaded", "已缓存集数"],
+  ];
 
   async function renderSubscriptions(force = false) {
     setActions(`
@@ -797,7 +1095,13 @@
     const hasCache = state.subscriptions.length > 0;
     if (hasCache) renderSubscriptionList();
     if (!hasCache || force) {
-      if (!hasCache) view.innerHTML = `<div class="grid stats">${Array.from({ length: 4 }, () => '<div class="skeleton" style="height:90px"></div>').join("")}</div>${loadingCards(8)}`;
+      if (!hasCache) {
+        view.innerHTML = `<div class="collect-page">
+          <div class="skeleton" style="height:42px;margin:4px 0 14px"></div>
+          <div class="skeleton" style="height:42px;margin-bottom:18px;max-width:520px"></div>
+          ${loadingCards(8)}
+        </div>`;
+      }
       const payload = await api(force ? "/api/index/index?refresh=1" : "/api/index/index");
       if (state.route !== "subscriptions") return;
       state.version = payload.version || state.version;
@@ -813,47 +1117,52 @@
       state.version = payload.version || state.version;
       document.getElementById("app-version").textContent = `uani ${state.version}`;
       const next = Array.isArray(payload.data) ? payload.data : [];
-      const same = JSON.stringify(next.map((x) => [x.id, x.bangumi_name, x.episode, x.status, x.downloaded, x.collection_type, x.cover])) === JSON.stringify(state.subscriptions.map((x) => [x.id, x.bangumi_name, x.episode, x.status, x.downloaded, x.collection_type, x.cover]));
+      const same = JSON.stringify(next.map((x) => [x.id, x.bangumi_name, x.episode, x.status, x.downloaded, x.downloaded_count, x.collection_type, x.cover])) === JSON.stringify(state.subscriptions.map((x) => [x.id, x.bangumi_name, x.episode, x.status, x.downloaded, x.downloaded_count, x.collection_type, x.cover]));
       state.subscriptions = next;
       if (!same) renderSubscriptionList();
     }).catch(() => {});
   }
 
+  function subscriptionSortLabel(value) {
+    return (subscriptionSorts.find(([key]) => key === value) || [value, value])[1];
+  }
+
+  function subscriptionCollectedCount(item) {
+    const source = [
+      ...(Array.isArray(item.kazumi_episodes) ? item.kazumi_episodes : []),
+      ...Object.keys(item.player || {}),
+    ];
+    return new Set(source.map(Number).filter((value) => value > 0)).size;
+  }
+
+  function subscriptionStatusLabel(item) {
+    const type = Number(item.collection_type || 3);
+    return (collectionTypes.find(([value]) => value === type) || [3, "在看"])[1];
+  }
+
   function renderSubscriptionList() {
-    const all = state.subscriptions;
-    preloadCovers(all);
+    preloadCovers(state.subscriptions);
     const filter = state.subscriptionFilter || "all";
-    const total = all.length;
-    const updated = all.filter((item) => Number(item.status) === 2).length;
-    const episodes = all.reduce((sum, item) => sum + Number(item.episode || 0), 0);
-    const covers = all.filter((item) => item.cover).length;
-    const counts = { all: all.length, cached: all.filter((item) => item.downloaded).length };
-    for (const [value] of followStatuses) {
-      if (value !== "all") counts[value] = all.filter((item) => Number(item.collection_type || 3) === Number(value)).length;
-    }
-    const chips = followStatuses.map(([value, label]) => `
-      <button class="chip ${filter === value ? "active" : ""}" data-action="subscription-filter" data-type="${value}">
-        ${label} <span class="badge muted">${counts[value] || 0}</span>
-      </button>`).join("") + `<button class="chip ${filter === "cached" ? "active" : ""}" data-action="subscription-filter" data-type="cached">已缓存 <span class="badge muted">${counts.cached || 0}</span></button>`;
+    const layout = state.subscriptionLayout || "list";
     view.innerHTML = `
-      <div class="grid stats">
-        <div class="stat"><div class="value">${total}</div><div class="label">追番总数</div></div>
-        <div class="stat"><div class="value">${updated}</div><div class="label">今日有更新</div></div>
-        <div class="stat"><div class="value">${episodes}</div><div class="label">已记录集数</div></div>
-        <div class="stat"><div class="value">${covers}</div><div class="label">本地封面</div></div>
-      </div>
-      <div class="panel">
-        <div class="toolbar" style="margin-bottom:14px"><div class="searchbox grow"><input id="subscription-search" type="search" placeholder="搜索追番名称…" value="${esc(state.subscriptionQuery || "")}" /></div><button class="btn" id="subscription-search-btn">搜索</button></div>
-        <div class="chips" style="margin-bottom:16px">${chips}</div>
+      <div class="collect-page">
+        <div class="collect-head">
+          <div class="cat-tabs" role="tablist">
+            ${collectTabs.map(([value, label]) => `<button class="cat-tab ${filter === value ? "is-active" : ""}" type="button" role="tab" aria-selected="${filter === value}" data-action="subscription-filter" data-type="${value}">${label}</button>`).join("")}
+          </div>
+          <div class="collect-count" id="collect-count"></div>
+        </div>
+        <div class="collect-controls">
+          <div class="searchbox collect-search"><input id="subscription-search" type="search" placeholder="搜索追番、别名…" value="${esc(state.subscriptionQuery || "")}" /></div>
+          <button class="btn small collect-sort" type="button" data-action="subscription-sort">${esc(subscriptionSortLabel(state.subscriptionSort))} ▾</button>
+          <div class="seg-toggle" role="group" aria-label="布局">
+            <button class="seg-btn ${layout === "grid" ? "active" : ""}" type="button" data-action="subscription-layout" data-layout="grid" aria-label="卡片视图" title="卡片视图">▦</button>
+            <button class="seg-btn ${layout === "list" ? "active" : ""}" type="button" data-action="subscription-layout" data-layout="list" aria-label="列表视图" title="列表视图">☰</button>
+          </div>
+        </div>
         <div id="subscription-cards"></div>
       </div>
     `;
-    const cardsBox = document.getElementById("subscription-cards");
-    const filtered = filteredSubscriptions();
-    if (cardsBox) {
-      if (!filtered.length) cardsBox.innerHTML = emptyState("▦", filter === "all" ? "没有匹配的追番" : "当前分类下没有番剧");
-      else renderCardsChunked(cardsBox, filtered, showCard);
-    }
     const input = document.getElementById("subscription-search");
     if (input) {
       let searchTimer = null;
@@ -861,60 +1170,28 @@
         clearTimeout(searchTimer);
         searchTimer = setTimeout(() => {
           state.subscriptionQuery = input.value;
-          const box = document.getElementById("subscription-cards");
-          if (!box) return;
-          const list = filteredSubscriptions();
-          if (!list.length) {
-            box.innerHTML = emptyState("▦", state.subscriptionFilter === "all" ? "没有匹配的追番" : "当前分类下没有番剧");
-            return;
-          }
-          renderCardsChunked(box, list, showCard);
+          renderSubscriptionBody();
         }, 120);
       };
       input.addEventListener("input", apply);
-      input.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); clearTimeout(searchTimer); state.subscriptionQuery = input.value; const box = document.getElementById("subscription-cards"); if (box) { const list = filteredSubscriptions(); if (!list.length) box.innerHTML = emptyState("▦", "没有匹配的追番"); else renderCardsChunked(box, list, showCard); } } });
-      const button = document.getElementById("subscription-search-btn");
-      if (button) button.addEventListener("click", () => { clearTimeout(searchTimer); state.subscriptionQuery = input.value; const box = document.getElementById("subscription-cards"); if (box) { const list = filteredSubscriptions(); if (!list.length) box.innerHTML = emptyState("▦", "没有匹配的追番"); else renderCardsChunked(box, list, showCard); } });
+      input.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter") return;
+        event.preventDefault();
+        clearTimeout(searchTimer);
+        state.subscriptionQuery = input.value;
+        renderSubscriptionBody();
+      });
     }
+    renderSubscriptionBody();
   }
 
-  function filteredSubscriptions() {
+  function subscriptionEmptyText() {
     const filter = state.subscriptionFilter || "all";
-    const query = String(state.subscriptionQuery || "").trim().toLowerCase();
-    return state.subscriptions.filter((item) => {
-      if (filter === "cached") {
-        if (!item.downloaded) return false;
-      } else if (filter !== "all" && Number(item.collection_type || 3) !== Number(filter)) return false;
-      if (!query) return true;
-      return [item.bangumi_name, item.display_name].filter(Boolean).some((value) => String(value).toLowerCase().includes(query));
-    });
-  }
-
-  function filteredCardsHtml() {
-    const filtered = filteredSubscriptions();
-    if (!filtered.length) return emptyState("▦", state.subscriptionFilter === "all" ? "没有匹配的追番" : "当前分类下没有番剧");
-    return `<div class="grid card-grid">${filtered.map((item, index) => showCard(item, index)).join("")}</div>`;
-  }
-
-  function renderCardsChunked(container, items, renderItem, isAlive = () => state.route === "subscriptions") {
-    const total = items.length;
-    if (!total) {
-      container.innerHTML = emptyState("▦", "没有匹配的追番");
-      return;
-    }
-    const chunk = 24;
-    container.innerHTML = `<div class="grid card-grid" id="cards-grid"></div>`;
-    const grid = container.querySelector("#cards-grid");
-    let index = 0;
-    const step = () => {
-      if (!isAlive() || !grid || !grid.isConnected) return;
-      const end = Math.min(index + chunk, total);
-      let html = "";
-      for (; index < end; index++) html += renderItem(items[index], index);
-      grid.insertAdjacentHTML("beforeend", html);
-      if (index < total) requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
+    if (state.subscriptionQuery) return filter === "all" ? "没有找到匹配的追番" : "当前分类没有匹配的番剧";
+    if (filter === "cached") return "还没有已缓存的番剧";
+    if (filter === "all") return "还没有收藏的番剧";
+    const label = (collectTabs.find(([value]) => value === filter) || [filter, ""])[1];
+    return `还没有${label}的番剧`;
   }
 
   function renderGridChunked(grid, items, renderItem, isAlive = () => true) {
@@ -936,22 +1213,159 @@
     requestAnimationFrame(step);
   }
 
+  function renderSubscriptionBody() {
+    const container = document.getElementById("subscription-cards");
+    if (!container) return;
+    const items = filteredSubscriptions();
+    const count = document.getElementById("collect-count");
+    if (count) count.textContent = `${items.length} 部`;
+    const layout = state.subscriptionLayout || "list";
+    if (!items.length) {
+      container.innerHTML = emptyState(state.subscriptionQuery ? "⌕" : "▦", subscriptionEmptyText());
+      return;
+    }
+    container.innerHTML = `<div class="${layout === "grid" ? "collect-grid" : "collect-list"}"></div>`;
+    const grid = container.firstElementChild;
+    renderGridChunked(grid, items, layout === "grid" ? collectItemCard : collectItemRow, () => state.route === "subscriptions");
+  }
+
+  function filteredSubscriptions() {
+    const filter = state.subscriptionFilter || "all";
+    const query = String(state.subscriptionQuery || "").trim().toLowerCase();
+    const words = query.split(/\s+/).filter(Boolean);
+    const list = state.subscriptions.filter((item) => {
+      if (filter === "cached") {
+        if (!item.downloaded) return false;
+      } else if (filter !== "all" && Number(item.collection_type || 3) !== Number(filter)) return false;
+      if (!words.length) return true;
+      const haystack = [
+        item.bangumi_name,
+        item.display_name,
+        ...(Array.isArray(item.aliases) ? item.aliases : []),
+        ...(Array.isArray(item.custom_aliases) ? item.custom_aliases : []),
+      ].filter(Boolean).join(" ").toLowerCase();
+      return words.every((word) => haystack.includes(word));
+    });
+    const titleOf = (item) => String(item.bangumi_name || item.display_name || "").toLowerCase();
+    const sort = state.subscriptionSort || "recent";
+    return list.sort((a, b) => {
+      let diff = 0;
+      if (sort === "title") diff = titleOf(a).localeCompare(titleOf(b), "zh-CN");
+      else if (sort === "episode") diff = Number(b.episode || 0) - Number(a.episode || 0);
+      else if (sort === "downloaded") diff = subscriptionCollectedCount(b) - subscriptionCollectedCount(a);
+      else diff = Number(b.updated_time || 0) - Number(a.updated_time || 0);
+      return diff || titleOf(a).localeCompare(titleOf(b), "zh-CN");
+    });
+  }
+
+  function collectStatusButton(item) {
+    const label = subscriptionStatusLabel(item);
+    const subjectId = Number(item.subject_id || 0);
+    if (!subjectId) return `<span class="badge muted">${esc(label)}</span>`;
+    return `<button class="btn small collect-status-btn" type="button" data-action="subscription-status" data-subject="${subjectId}" data-id="${esc(item.id || "")}" data-type="${Number(item.collection_type || 3)}" title="修改追番状态">${esc(label)}<span class="collect-caret">▾</span></button>`;
+  }
+
+  function collectItemRow(item, index) {
+    const name = item.bangumi_name || item.display_name || "";
+    const cover = coverURL(item.cover);
+    const count = subscriptionCollectedCount(item);
+    const weekday = item.update_day ? dayName(item.update_day) : "";
+    const meta = [
+      weekday,
+      `记录到 EP ${Number(item.episode || 0)}`,
+      item.display_name && item.display_name !== name ? item.display_name : "",
+    ].filter(Boolean).join(" · ");
+    return `
+      <div class="collect-row" data-action="open-show" data-id="${esc(item.id || name)}" data-card-index="${index}" role="button" tabindex="0">
+        <div class="collect-row-cover">
+          <div class="collect-fallback">${esc((name || "?").slice(0, 1))}</div>
+          ${coverImgTag(cover, name, "collect-img", "", index < 8)}
+        </div>
+        <div class="collect-body">
+          <div class="collect-title">${esc(name)}</div>
+          <div class="collect-meta">${esc(meta || "暂无播出信息")}</div>
+          <div class="collect-foot">
+            ${collectStatusButton(item)}
+            ${Number(item.status) === 2 ? '<span class="badge good">有更新</span>' : ""}
+            ${count ? `<span class="badge muted">已缓存 ${count} 集</span>` : ""}
+            <span class="spacer"></span>
+            ${item.downloaded ? `<button class="btn small primary" type="button" data-action="open-local-watch" data-id="${esc(item.id || "")}" data-name="${esc(name)}">开始观看</button>` : ""}
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function collectItemCard(item, index) {
+    const name = item.bangumi_name || item.display_name || "";
+    const cover = coverURL(item.cover);
+    const count = subscriptionCollectedCount(item);
+    const metaParts = [`EP ${Number(item.episode || 0)}`];
+    if ((state.subscriptionFilter || "all") === "all") metaParts.push(subscriptionStatusLabel(item));
+    return `
+      <article class="collect-card" data-action="open-show" data-id="${esc(item.id || name)}" data-card-index="${index}" role="button" tabindex="0">
+        <div class="collect-card-cover">
+          <div class="collect-card-fallback">${esc((name || "?").slice(0, 1))}</div>
+          ${coverImgTag(cover, name, "collect-card-img", "", index < 8)}
+          <div class="collect-badge-overlay">
+            ${Number(item.status) === 2 ? '<span class="badge good">有更新</span>' : ""}
+            ${count ? `<span class="badge good">已缓存 ${count} 集</span>` : ""}
+          </div>
+        </div>
+        <div class="collect-card-foot">
+          <div class="collect-card-text">
+            <div class="collect-card-title">${esc(name)}</div>
+            <div class="collect-card-meta">${esc(metaParts.filter(Boolean).join(" · "))}</div>
+          </div>
+          ${collectStatusButton(item)}
+        </div>
+      </article>`;
+  }
+
+  async function changeSubscriptionStatus(subjectId, type) {
+    const item = state.subscriptions.find((entry) => Number(entry.subject_id) === Number(subjectId));
+    if (!item) return;
+    const label = (collectionTypes.find(([value]) => value === Number(type)) || [type, type])[1];
+    const oldType = Number(item.collection_type || 3);
+    // Save the local state immediately and only then talk to Bangumi. The
+    // server also persists locally first, so a missing token or a slow mirror
+    // can no longer make this switch hang or fail.
+    item.collection_type = Number(type);
+    if (state.detail && Number(state.detail.subjectId) === Number(subjectId)) {
+      state.detail.collectionType = Number(type);
+      state.detail.collectionLoaded = true;
+    }
+    renderSubscriptionList();
+    try {
+      await api("/api/admin/bangumi/collection", {
+        method: "POST",
+        body: { subject_id: Number(subjectId), type: Number(type), name: item.bangumi_name },
+        admin: true,
+      });
+      clearedCollections.delete(Number(subjectId));
+      toast(`已标记为「${label}」`, "good", 3200);
+    } catch (err) {
+      item.collection_type = oldType;
+      if (state.detail && Number(state.detail.subjectId) === Number(subjectId)) {
+        state.detail.collectionType = oldType;
+      }
+      renderSubscriptionList();
+      showNotice("状态更新失败", err.message || String(err), "bad");
+    }
+  }
+
   function updateSubscriptionFilterUI() {
-    const cards = document.getElementById("subscription-cards");
-    if (!cards) {
+    const filter = state.subscriptionFilter || "all";
+    const tabs = $$("#view [data-action='subscription-filter']");
+    if (!tabs.length) {
       renderSubscriptionList();
       return;
     }
-    const filter = state.subscriptionFilter || "all";
-    $$("#view [data-action='subscription-filter']").forEach((chip) => {
-      chip.classList.toggle("active", (chip.dataset.type || "all") === filter);
+    tabs.forEach((node) => {
+      const active = (node.dataset.type || "all") === filter;
+      node.classList.toggle("is-active", active);
+      node.setAttribute("aria-selected", String(active));
     });
-    const filtered = filteredSubscriptions();
-    if (!filtered.length) {
-      cards.innerHTML = emptyState("▦", state.subscriptionFilter === "all" ? "没有匹配的追番" : "当前分类下没有番剧");
-      return;
-    }
-    renderCardsChunked(cards, filtered, showCard);
+    renderSubscriptionBody();
   }
 
   function episodeSummary(item, downloadedOnly = false) {
@@ -973,28 +1387,6 @@
       prev = value;
     }
     return `${episodes.length} 集 · ${parts.slice(0, 10).join(",")}${parts.length > 10 ? "…" : ""}`;
-  }
-
-  function showCard(item, index = -1) {
-    const update = Number(item.status) === 2 ? '<span class="badge good">有更新</span>' : "";
-    const kazumiCount = Array.isArray(item.kazumi_episodes) ? item.kazumi_episodes.length : 0;
-    const cached = item.downloaded ? `<span class="badge good">已下载${kazumiCount ? ` ${kazumiCount} 集` : ""}</span>` : "";
-    const follow = { 1: "想看", 2: "看过", 3: "在看", 4: "搁置", 5: "抛弃" }[Number(item.collection_type || 3)] || "在看";
-    const cover = coverURL(item.cover);
-    return `
-      <article class="show-card" data-action="open-show" data-id="${esc(item.id || item.bangumi_name)}" data-card-index="${index}">
-        <div class="cover-wrap">
-          <div class="cover-fallback">${esc((item.bangumi_name || "?").slice(0, 1))}</div>
-          ${coverImgTag(cover, item.bangumi_name || "", "cover", "", index >= 0 && index < 8)}
-        </div>
-        <div class="show-meta">
-          <div class="show-name">${esc(item.bangumi_name)}</div>
-          <div class="show-sub"><span>${esc(item.display_name || "")}</span><span>记录到 EP ${Number(item.episode || 0)}</span></div>
-          <div class="show-sub"><span class="badge muted">${follow}</span>${update}${cached}<span>${esc(dayName(item.update_day))}</span></div>
-          <div class="show-sub"><span>${item.downloaded ? "已下载/已缓存" : "已安装"} ${esc(episodeSummary(item, true))}</span></div>
-          ${item.downloaded ? `<div class="show-sub"><button class="btn small primary" data-action="open-local-watch" data-id="${esc(item.id || "")}" data-name="${esc(item.bangumi_name || "")}">开始观看</button></div>` : ""}
-        </div>
-      </article>`;
   }
 
   async function openShow(id, target) {
@@ -1026,7 +1418,233 @@
     }
   }
 
+  function danmakuPrefs() {
+    let stored = {};
+    try { stored = JSON.parse(localStorage.getItem("uani_danmaku_prefs") || "{}") || {}; } catch (_) { stored = {}; }
+    const enabled = stored.enabled !== false;
+    const fontSize = Math.min(36, Math.max(14, Number(stored.fontSize) || 22));
+    const opacity = Math.min(1, Math.max(0.2, Number(stored.opacity) || 0.8));
+    const speed = Math.min(20, Math.max(5, Number(stored.speed) || 10));
+    return { enabled, fontSize, opacity, speed };
+  }
+
+  function saveDanmakuPrefs(patch) {
+    try { localStorage.setItem("uani_danmaku_prefs", JSON.stringify({ ...danmakuPrefs(), ...patch })); } catch (_) {}
+  }
+
+  // Canvas danmaku renderer adapted from KazumiWeb. It keeps a small lane
+  // scheduler so rolling / top / bottom comments do not overlap.
+  class DanmakuLayer {
+    constructor(video, container) {
+      this.video = video;
+      this.container = container;
+      this.canvas = document.createElement("canvas");
+      this.canvas.className = "danmaku-canvas";
+      this.canvas.setAttribute("aria-hidden", "true");
+      container.append(this.canvas);
+      this.ctx = this.canvas.getContext("2d");
+      this.items = [];
+      this.cursor = 0;
+      this.activeRolling = [];
+      this.activeFixed = [];
+      this.lanes = { rolling: [], top: [], bottom: [] };
+      this.lineH = 28;
+      this.lastVideoTime = 0;
+      this.lastTickAt = 0;
+      this.rafId = null;
+      this.config = danmakuPrefs();
+      this.applyVisibility();
+      if (typeof ResizeObserver === "function") {
+        this.resizeObs = new ResizeObserver(() => this.resize());
+        this.resizeObs.observe(container);
+      }
+      this.resize();
+      this.start();
+    }
+
+    applyVisibility() {
+      this.canvas.classList.toggle("is-hidden", !this.config.enabled);
+    }
+
+    setConfig(patch) {
+      Object.assign(this.config, patch);
+      saveDanmakuPrefs(this.config);
+      this.applyVisibility();
+      this.recomputeLanes();
+    }
+
+    resize() {
+      const rect = this.canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      this.canvas.width = Math.max(1, Math.round(rect.width * dpr));
+      this.canvas.height = Math.max(1, Math.round(rect.height * dpr));
+      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      this.cssWidth = rect.width;
+      this.cssHeight = rect.height;
+      this.recomputeLanes();
+    }
+
+    recomputeLanes() {
+      const lineH = this.config.fontSize + 6;
+      this.lineH = lineH;
+      const maxLanes = Math.max(1, Math.floor((this.cssHeight || 0) * 0.75 / lineH));
+      const reset = (arr) => {
+        const out = new Array(maxLanes).fill(0);
+        for (let i = 0; i < Math.min(arr.length, maxLanes); i += 1) out[i] = arr[i];
+        return out;
+      };
+      this.lanes.rolling = reset(this.lanes.rolling);
+      this.lanes.top = reset(this.lanes.top);
+      this.lanes.bottom = reset(this.lanes.bottom);
+    }
+
+    load(items) {
+      this.items = (items || [])
+        .filter((item) => item && Number.isFinite(Number(item.time)) && String(item.message || "").trim())
+        .map((item) => ({ ...item, time: Number(item.time) || 0 }))
+        .sort((a, b) => a.time - b.time);
+      this.cursor = 0;
+      this.activeRolling = [];
+      this.activeFixed = [];
+      this.lanes.rolling = this.lanes.rolling.map(() => 0);
+      this.lanes.top = this.lanes.top.map(() => 0);
+      this.lanes.bottom = this.lanes.bottom.map(() => 0);
+    }
+
+    get count() { return this.items.length; }
+
+    start() {
+      if (this.rafId != null) return;
+      const tick = (now) => {
+        if (!this.lastTickAt) this.lastTickAt = now;
+        const dt = Math.min(0.1, (now - this.lastTickAt) / 1000);
+        this.lastTickAt = now;
+        this.update(dt);
+        this.render();
+        this.rafId = requestAnimationFrame(tick);
+      };
+      this.rafId = requestAnimationFrame(tick);
+    }
+
+    stop() {
+      if (this.rafId != null) cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+
+    dispose() {
+      this.stop();
+      try { if (this.resizeObs) this.resizeObs.disconnect(); } catch (_) {}
+      try { this.canvas.remove(); } catch (_) {}
+      this.items = [];
+    }
+
+    update(dt) {
+      if (!this.config.enabled || !this.items.length || !this.video) return;
+      const now = this.video.currentTime;
+      if (Math.abs(now - this.lastVideoTime) > 1) {
+        let lo = 0;
+        let hi = this.items.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (this.items[mid].time < now) lo = mid + 1;
+          else hi = mid;
+        }
+        this.cursor = lo;
+        this.activeRolling = [];
+        this.activeFixed = [];
+      }
+      this.lastVideoTime = now;
+      if (this.video.paused) return;
+      while (this.cursor < this.items.length && this.items[this.cursor].time <= now) {
+        this.emit(this.items[this.cursor]);
+        this.cursor += 1;
+      }
+      for (const item of this.activeRolling) item.x -= item.speed * dt;
+      this.activeRolling = this.activeRolling.filter((item) => item.x + item.width > 0);
+      this.activeFixed = this.activeFixed.filter((item) => now < item.endTime);
+    }
+
+    emit(item) {
+      const W = this.cssWidth || 0;
+      const H = this.cssHeight || 0;
+      if (!W || !H) return;
+      this.ctx.font = `${this.config.fontSize}px sans-serif`;
+      const width = this.ctx.measureText(item.message).width;
+      const color = `#${(Number(item.color) || 0xffffff).toString(16).padStart(6, "0")}`;
+      if (item.type === 1) {
+        const duration = this.config.speed;
+        const speed = (W + width) / duration;
+        const now = this.video.currentTime;
+        let laneIdx = -1;
+        for (let i = 0; i < this.lanes.rolling.length; i += 1) {
+          if (this.lanes.rolling[i] <= now) { laneIdx = i; break; }
+        }
+        if (laneIdx < 0) return;
+        this.lanes.rolling[laneIdx] = now + width / speed + 0.3;
+        this.activeRolling.push({
+          message: item.message, x: W, y: laneIdx * this.lineH + this.config.fontSize,
+          speed, width, color,
+        });
+      } else if (item.type === 4 || item.type === 5) {
+        const top = item.type === 5;
+        const lanes = top ? this.lanes.top : this.lanes.bottom;
+        const now = this.video.currentTime;
+        let laneIdx = -1;
+        for (let i = 0; i < lanes.length; i += 1) {
+          if (lanes[i] <= now) { laneIdx = i; break; }
+        }
+        if (laneIdx < 0) return;
+        const duration = 4;
+        lanes[laneIdx] = now + duration;
+        const y = top
+          ? laneIdx * this.lineH + this.config.fontSize + 4
+          : H - laneIdx * this.lineH - 8;
+        this.activeFixed.push({
+          message: item.message, x: Math.max(4, (W - width) / 2), y,
+          width, color, endTime: now + duration,
+        });
+      }
+    }
+
+    render() {
+      if (!this.config.enabled) return;
+      const ctx = this.ctx;
+      ctx.clearRect(0, 0, this.cssWidth || 0, this.cssHeight || 0);
+      ctx.globalAlpha = this.config.opacity;
+      ctx.font = `${this.config.fontSize}px sans-serif`;
+      ctx.textBaseline = "alphabetic";
+      ctx.shadowColor = "rgba(0,0,0,0.85)";
+      ctx.shadowBlur = 3;
+      for (const item of this.activeRolling) {
+        ctx.fillStyle = item.color;
+        ctx.fillText(item.message, item.x, item.y);
+      }
+      for (const item of this.activeFixed) {
+        ctx.fillStyle = item.color;
+        ctx.fillText(item.message, item.x, item.y);
+      }
+    }
+  }
+
+  function disposeDanmakuLayer() {
+    if (state.danmakuLayer) {
+      try { state.danmakuLayer.dispose(); } catch (_) {}
+      state.danmakuLayer = null;
+    }
+    state.danmakuLoadedFor = "";
+  }
+
   function stopVideoPlayback() {
+    disposeDanmakuLayer();
+    disposePlayerKeys();
+    if (downloadPickerDialog && downloadPickerDialog.open) closeDialog(downloadPickerDialog);
+    if (danmakuSourceDialog && danmakuSourceDialog.open) closeDialog(danmakuSourceDialog);
+    const pseudo = modalBody.querySelector(".player-wrap.is-pseudo-fullscreen");
+    if (pseudo) pseudo.classList.remove("is-pseudo-fullscreen");
+    document.body.classList.remove("player-pseudo-fullscreen");
+    if (document.fullscreenElement && modalBody.contains(document.fullscreenElement)) {
+      try { document.exitFullscreen(); } catch (_) {}
+    }
     const player = state.player;
     state.player = null;
     if (!player) return;
@@ -1102,58 +1720,367 @@
   });
 
 
-  function playerEpisodesTemplate(context) {
-    if (!context) return "";
-    if (context.kind === "online") return onlinePlayerEpisodesTemplate(context);
+  function playerCurrentEpisodeIndex(context) {
+    if (!context) return -1;
+    if (context.kind === "online") return Math.max(0, Number(context.episodeIndex) || 0);
     const episodes = Array.isArray(context.episodes) ? context.episodes : [];
-    if (!episodes.length) return "";
-    const current = formatEpisodeNumber(context.current || "");
-    const currentPath = String(context.currentPath || "");
-    return `
-      <div class="player-episodes">
-        <div class="panel-head" style="margin-top:16px">
-          <h3>本地剧集</h3>
-          <span class="badge good">已缓存 ${episodes.length} 集</span>
-        </div>
-        <div class="episode-grid">${episodes.map((entry) => {
-          const episode = formatEpisodeNumber(entry.episode);
-          const active = currentPath && entry.path ? String(entry.path) === currentPath : episode === current;
-          return `<button class="episode-btn ${active ? "active" : ""}" data-action="player-episode" data-path="${esc(entry.path)}" data-title="${esc(entry.title || `第 ${episode} 集`)}" data-episode="${esc(episode)}">${esc(episode)}</button>`;
-        }).join("")}</div>
-      </div>`;
+    if (context.currentPath) {
+      const byPath = episodes.findIndex((entry) => String(entry.path) === String(context.currentPath));
+      if (byPath >= 0) return byPath;
+    }
+    if (context.current) {
+      const byEpisode = episodes.findIndex((entry) => String(entry.episode) === String(context.current));
+      if (byEpisode >= 0) return byEpisode;
+    }
+    return -1;
   }
 
-  function onlinePlayerEpisodesTemplate(context) {
+  function playerEpisodeCount(context) {
+    if (!context) return 0;
+    if (context.kind === "online") {
+      const road = (context.roads || [])[context.roadIndex] || {};
+      return (road.urls || []).length;
+    }
+    return (context.episodes || []).length;
+  }
+
+  function playerPrefs() {
+    let stored = {};
+    try { stored = JSON.parse(localStorage.getItem("uani_player_prefs") || "{}") || {}; } catch (_) { stored = {}; }
+    const rate = Number(stored.rate);
+    const fit = String(stored.fit || "");
+    return {
+      rate: [0.5, 0.75, 1, 1.25, 1.5, 2].includes(rate) ? rate : 1,
+      fit: ["contain", "cover", "fill"].includes(fit) ? fit : "contain",
+    };
+  }
+
+  function savePlayerPrefs(patch) {
+    try { localStorage.setItem("uani_player_prefs", JSON.stringify({ ...playerPrefs(), ...patch })); } catch (_) {}
+  }
+
+  function supportsPictureInPicture() {
+    if (document.pictureInPictureEnabled) return true;
+    try { return typeof document.createElement("video").webkitSetPresentationMode === "function"; } catch (_) { return false; }
+  }
+
+  function playerEpisodeRow({ active, name, sub, subHtml, action, attrs = "", disabled = false }) {
+    return `<button class="ep-row ${active ? "is-current" : ""}" type="button" ${disabled ? "disabled" : `data-action="${action}"`} ${attrs}>
+      <span class="ep-row-body"><span class="ep-row-name">${esc(name)}</span>${subHtml ? `<span class="ep-row-sub">${subHtml}</span>` : sub ? `<span class="ep-row-sub">${esc(sub)}</span>` : ""}</span>
+      <span class="ep-row-icon">${active ? "▶" : disabled ? "×" : "›"}</span>
+    </button>`;
+  }
+
+  const episodeViewIcons = {
+    list: `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1" fill="currentColor" stroke="none"/></svg>`,
+    grid: `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></svg>`,
+  };
+  const downloadIcon = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>`;
+  const locateIcon = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="6"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>`;
+  const heartIcon = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8l1.1 1.1L12 21l7.8-7.5 1.1-1.1a5.5 5.5 0 0 0-.1-7.8Z"/></svg>`;
+
+  function episodeViewToggleTemplate() {
+    const nextView = state.episodeView === "grid" ? "list" : "grid";
+    const icon = nextView === "grid" ? episodeViewIcons.grid : episodeViewIcons.list;
+    const title = nextView === "grid" ? "切换为网格视图" : "切换为列表视图";
+    return `<button class="circle-icon-btn" type="button" data-action="episode-view" data-view="${nextView}" title="${title}" aria-label="${title}">${icon}</button>`;
+  }
+
+  function episodeToolbarTemplate(downloadAttrs, downloadEnabled = true, extra = "", downloadTitle = "") {
+    const title = downloadTitle || (downloadEnabled ? "选择要下载的集数" : "本地剧集已下载");
+    const download = downloadAttrs
+      ? `<button class="circle-icon-btn" type="button" data-action="player-download" ${downloadAttrs} ${downloadEnabled ? "" : "disabled"} title="${title}" aria-label="下载">${downloadIcon}</button>`
+      : "";
+    return `<div class="ep-toolbar ep-actions-row">
+      <button class="circle-icon-btn" type="button" data-action="player-locate" title="定位当前集" aria-label="定位当前集">${locateIcon}</button>
+      ${episodeViewToggleTemplate()}
+      ${download}
+      ${extra}
+    </div>`;
+  }
+
+  function localEpisodeModel(context) {
+    const episodes = Array.isArray(context.episodes) ? context.episodes : [];
+    const map = new Map();
+    let maxNumber = 0;
+    episodes.forEach((entry, index) => {
+      const number = Math.floor(Number(entry.number || entry.episode) || index + 1);
+      if (number > 0) {
+        map.set(number, entry);
+        maxNumber = Math.max(maxNumber, number);
+      }
+    });
+    const subjectTotal = Math.floor(Number(context.total) || Number(state.detail.subject && state.detail.subject.eps) || 0);
+    const minNumber = map.size ? Math.min(...map.keys()) : 1;
+    const start = subjectTotal > 0 && minNumber > subjectTotal ? minNumber : 1;
+    const total = subjectTotal > 0 ? subjectTotal : Math.max(maxNumber, episodes.length);
+    const end = start + total - 1;
+    const model = [];
+    for (let number = start; number <= end; number += 1) {
+      const entry = map.get(number) || null;
+      model.push({ number, label: formatEpisodeNumber(number), entry, downloaded: !!entry });
+    }
+    return { model, total, downloaded: map.size };
+  }
+
+  function localEpisodeListTemplate(context) {
+    const episodes = Array.isArray(context.episodes) ? context.episodes : [];
+    if (!episodes.length) return emptyState("◌", "没有可播放的剧集");
+    const current = playerCurrentEpisodeIndex(context);
+    const currentEntry = current >= 0 ? episodes[current] : null;
+    const currentNumber = Math.floor(Number((currentEntry && (currentEntry.number || currentEntry.episode)) || 0) || 0);
+    const { model, total } = localEpisodeModel(context);
+    const counts = `<span class="ep-count">共 ${total} 集</span>`;
+    if (state.episodeView === "grid") {
+      return `${episodeToolbarTemplate('data-road="-2"', true, counts, "自动搜索下载源")}
+        <div class="ep-grid">${model.map((item) => {
+          const active = currentNumber > 0 && Number(item.number) === currentNumber;
+          if (!item.downloaded) {
+            return `<button class="ep-tile player-ep-cell is-missing" type="button" disabled title="未下载">
+              <span class="ep-tile-name">${esc(item.label)}</span>
+              <span class="ep-tile-sub">未下载</span>
+            </button>`;
+          }
+          return `<button class="ep-tile player-ep-cell ${active ? "is-current" : ""} is-downloaded" type="button" data-action="player-episode" data-path="${esc(item.entry.path)}" data-title="${esc(item.entry.title || `第 ${item.label} 集`)}" data-episode="${esc(item.label)}">
+            <span class="ep-tile-name">${esc(item.label)}</span>
+            <span class="ep-tile-sub">${active ? "播放中" : "✓ 已下载"}</span>
+          </button>`;
+        }).join("")}</div>`;
+    }
+    return `${episodeToolbarTemplate('data-road="-2"', true, counts, "自动搜索下载源")}
+      <div class="ep-list">${model.map((item) => {
+        if (!item.downloaded) {
+          return `<div class="episode-item player-ep-row is-missing">
+            <span class="episode-label player-ep-play">第 ${esc(item.label)} 集 <span class="badge muted">未下载</span></span>
+          </div>`;
+        }
+        const active = currentNumber > 0 && Number(item.number) === currentNumber;
+        return playerEpisodeRow({
+          active,
+          name: `第 ${item.label} 集`,
+          subHtml: active ? "正在播放" : '<span class="badge downloaded-badge">✓ 已下载</span>',
+          action: "player-episode",
+          attrs: `data-path="${esc(item.entry.path)}" data-title="${esc(item.entry.title || `第 ${item.label} 集`)}" data-episode="${esc(item.label)}"`,
+        });
+      }).join("")}</div>`;
+  }
+
+  function onlineEpisodeListTemplate(context) {
     const roads = Array.isArray(context.roads) ? context.roads : [];
     if (!roads.length) return emptyState("◌", "该来源没有可用剧集");
     const roadIndex = Math.max(0, Math.min(Number(context.roadIndex) || 0, roads.length - 1));
-    const road = roads[roadIndex];
-    const episodeIndex = Math.max(0, Math.min(Number(context.episodeIndex) || 0, (road.urls || []).length - 1));
-    const sources = (state.watch.sources || [])
-      .map((item, index) => ({ ...item, index }))
-      .filter((item) => item.source && !item.error);
+    const road = roads[roadIndex] || {};
+    const urls = Array.isArray(road.urls) ? road.urls : [];
+    const names = Array.isArray(road.names) ? road.names : [];
+    const current = Math.max(0, Math.min(Number(context.episodeIndex) || 0, urls.length - 1));
+    const sources = state.watch.sources || [];
+    const sourceIndex = Number(context.sourceIndex);
+    const downloaded = downloadedWatchEpisodeSet();
+    const queued = watchQueuedEpisodeSet();
+
+    const sourceSelect = sources.length ? `
+      <label class="route-select-wrap"><span>播放来源</span>
+        <select class="route-select" id="player-source-select" aria-label="播放来源">
+          ${sources.map((item, index) => {
+            const usable = !!item.source && !item.error;
+            const label = [item.rule || `来源 ${index + 1}`, item.name, item.error].filter(Boolean).join(" · ");
+            return `<option value="${index}" ${index === sourceIndex ? "selected" : ""} ${usable ? "" : "disabled"}>${esc(label)}</option>`;
+          }).join("")}
+        </select>
+      </label>` : "";
+
+    const routeSelect = roads.length ? `
+      <label class="route-select-wrap"><span>播放线路</span>
+        <select class="route-select" id="player-road-select" aria-label="播放线路">
+          ${roads.map((item, index) => `<option value="${index}" ${index === roadIndex ? "selected" : ""}>${esc(item.name || `线路 ${index + 1}`)} · ${(item.urls || []).length} 集</option>`).join("")}
+        </select>
+      </label>` : "";
+
+    let body;
+    if (state.episodeView === "grid") {
+      body = `<div class="ep-grid">${urls.map((url, index) => {
+        const downloadedEp = downloaded.has(watchEpisodeNumber(road, index));
+        const queuedEp = !downloadedEp && queued.has(watchEpisodeNumber(road, index));
+        const active = index === current;
+        return `<button class="ep-tile player-ep-cell ${active ? "is-current" : ""} ${downloadedEp ? "is-downloaded" : ""} ${queuedEp ? "is-queued" : ""}" type="button" data-action="player-online-episode" data-road="${roadIndex}" data-index="${index}" title="${esc(url)}">
+          <span class="ep-tile-name">${esc(formatEpisodeNumber(episodeFromName(names[index] || "", index + 1)))}</span>
+          <span class="ep-tile-sub">${active ? "播放中" : downloadedEp ? "✓ 已下载" : queuedEp ? "已加入" : "未下载"}</span>
+        </button>`;
+      }).join("")}</div>`;
+    } else {
+      body = `<div class="ep-list">${urls.map((url, index) => {
+        const downloadedEp = downloaded.has(watchEpisodeNumber(road, index));
+        const queuedEp = !downloadedEp && queued.has(watchEpisodeNumber(road, index));
+        const active = index === current;
+        return `
+          <div class="episode-item player-ep-row ${active ? "is-current" : ""} ${downloadedEp ? "is-downloaded" : ""} ${queuedEp ? "is-queued" : ""}" data-road="${roadIndex}" data-index="${index}">
+            <button class="episode-label player-ep-play" type="button" data-action="player-online-episode" data-road="${roadIndex}" data-index="${index}" title="${esc(url)}">
+              ${esc(names[index] || `第 ${index + 1} 集`)}
+              ${active ? '<span class="badge good">播放中</span>' : ""}
+              ${downloadedEp ? '<span class="badge downloaded-badge">✓ 已下载</span>' : queuedEp ? '<span class="badge muted">已加入下载</span>' : '<span class="badge muted">未下载</span>'}
+            </button>
+          </div>`;
+      }).join("")}</div>`;
+    }
+
+    return `${sourceSelect}
+      ${routeSelect}
+      ${episodeToolbarTemplate(`data-road="${roadIndex}"`, true)}
+      ${body}`;
+  }
+
+  function onlineSourcesTemplate(context) {
+    const sources = state.watch.sources || [];
+    const roads = Array.isArray(context.roads) ? context.roads : [];
+    const roadIndex = Math.max(0, Math.min(Number(context.roadIndex) || 0, roads.length - 1));
     const currentSource = Number(context.sourceIndex);
-    const sourceChips = sources.length > 1 ? `
-      <div class="chips" style="margin-bottom:10px">
-        <span class="muted small" style="align-self:center">切换来源：</span>
-        ${sources.map((item) => `<button class="chip ${item.index === currentSource ? "active" : ""}" data-action="player-online-source" data-index="${item.index}" data-episode="${episodeIndex}" title="${esc(item.source)}">${esc(item.rule)}${item.name ? ` · ${esc(item.name)}` : ""}</button>`).join("")}
-      </div>` : "";
-    const roadChips = roads.length > 1 ? `
-      <div class="chips" style="margin-bottom:10px">
-        <span class="muted small" style="align-self:center">切换线路：</span>
-        ${roads.map((item, index) => `<button class="chip ${index === roadIndex ? "active" : ""}" data-action="player-online-road" data-road="${index}" data-episode="${episodeIndex}">${esc(item.name || `线路 ${index + 1}`)}</button>`).join("")}
-      </div>` : "";
+    const sourceRows = sources.map((item, index) => {
+      const usable = !!item.source && !item.error;
+      const active = index === currentSource;
+      return playerEpisodeRow({
+        active,
+        name: item.rule || `来源 ${index + 1}`,
+        sub: item.error || item.name || (usable ? "可用" : "不可用"),
+        action: "player-online-source",
+        attrs: `data-index="${index}" data-episode="${Number(context.episodeIndex) || 0}"`,
+        disabled: !usable,
+      });
+    }).join("");
+    const roadRows = roads.length > 1 ? `
+      <div class="ep-toolbar"><span class="ep-count">播放线路 · ${roads.length} 条</span></div>
+      <div class="ep-list">${roads.map((item, index) => playerEpisodeRow({
+        active: index === roadIndex,
+        name: item.name || `线路 ${index + 1}`,
+        sub: `${(item.urls || []).length} 集`,
+        action: "player-online-road",
+        attrs: `data-road="${index}" data-episode="${Number(context.episodeIndex) || 0}"`,
+      })).join("")}</div>` : "";
     return `
-      <div class="player-episodes">
-        <div class="panel-head" style="margin-top:16px">
-          <h3>在线剧集</h3>
-          <span class="badge">${esc(road.name || `线路 ${roadIndex + 1}`)}</span>
-          <span class="muted small">${(road.urls || []).length} 集</span>
+      <div class="ep-toolbar"><span class="ep-count">播放来源 · ${sources.length} 个</span></div>
+      <div class="ep-list">${sourceRows || emptyState("◌", "没有可用来源")}</div>
+      ${roadRows}`;
+  }
+
+  function playerLocalInfoTemplate(context) {
+    const episodes = Array.isArray(context.episodes) ? context.episodes : [];
+    const current = playerCurrentEpisodeIndex(context);
+    const entry = current >= 0 ? episodes[current] : null;
+    return `
+      <div class="player-info-list">
+        <div class="player-info-row"><span>名称</span><b>${esc(context.name || "本地视频")}</b></div>
+        <div class="player-info-row"><span>已缓存</span><b>${episodes.length} 集</b></div>
+        <div class="player-info-row"><span>当前</span><b>${entry ? `第 ${esc(formatEpisodeNumber(entry.episode))} 集` : "-"}</b></div>
+      </div>
+      <p class="muted small">MKV / HEVC 等格式可能无法在浏览器中直接播放，可以改用本地播放器或在新窗口打开。</p>`;
+  }
+
+  function danmakuPanelTemplate(context) {
+    const prefs = danmakuPrefs();
+    return `
+      <div class="dm-panel" id="danmaku-panel">
+        <div class="dm-head">
+          <div class="grow">
+            <div class="dm-title">弹幕</div>
+            <div class="muted small" id="dm-desc">${context && context.subjectId ? "正在匹配弹幕…" : "缺少 Bangumi 条目 ID，可手动选择弹幕源"}</div>
+          </div>
+          <button class="btn small" type="button" data-action="danmaku-source">弹幕源</button>
         </div>
-        ${sourceChips}
-        ${roadChips}
-        <div class="episode-grid">${(road.urls || []).map((url, index) => `
-          <button class="episode-btn ${index === episodeIndex ? "active" : ""}" data-action="player-online-episode" data-road="${roadIndex}" data-index="${index}" title="${esc(url)}">${esc((road.names || [])[index] || `第 ${index + 1} 集`)}</button>`).join("")}</div>
+        <div class="dm-row">
+          <span>显示弹幕</span>
+          <button class="switch ${prefs.enabled ? "on" : ""}" type="button" role="switch" aria-pressed="${prefs.enabled}" data-action="danmaku-toggle"></button>
+        </div>
+        <label class="dm-row">
+          <span>字号</span>
+          <input id="dm-font" type="range" min="14" max="36" step="1" value="${prefs.fontSize}" />
+          <b id="dm-font-value">${prefs.fontSize} px</b>
+        </label>
+        <label class="dm-row">
+          <span>不透明度</span>
+          <input id="dm-opacity" type="range" min="20" max="100" step="5" value="${Math.round(prefs.opacity * 100)}" />
+          <b id="dm-opacity-value">${Math.round(prefs.opacity * 100)}%</b>
+        </label>
+        <label class="dm-row">
+          <span>滚动时长</span>
+          <input id="dm-speed" type="range" min="5" max="20" step="1" value="${prefs.speed}" />
+          <b id="dm-speed-value">${prefs.speed} 秒</b>
+        </label>
+        <div class="dm-actions">
+          <button class="btn small ghost" type="button" data-action="danmaku-reload">重新加载弹幕</button>
+        </div>
+      </div>`;
+  }
+
+  function playerCommentsTemplate() {
+    return `<div class="ep-comments" id="player-comments">
+      <div class="player-empty muted small">打开「评论」标签后加载本集评论。</div>
+    </div>`;
+  }
+
+  function playerPanelTemplate(context) {
+    if (!context) return "";
+    const online = context.kind === "online";
+    const tabs = [["episodes", "选集"]];
+    tabs.push(["comments", "评论"], ["danmaku", "弹幕"]);
+    if (!online) tabs.push(["info", "信息"]);
+    const bodies = {
+      episodes: online ? onlineEpisodeListTemplate(context) : localEpisodeListTemplate(context),
+      comments: playerCommentsTemplate(),
+      danmaku: danmakuPanelTemplate(context),
+      info: online ? "" : playerLocalInfoTemplate(context),
+    };
+    return `
+      <aside class="player-panel" aria-label="播放选集">
+        <div class="player-tabs" role="tablist">
+          ${tabs.map(([key, label], index) => `<button class="player-tab ${index === 0 ? "is-active" : ""}" type="button" role="tab" aria-selected="${index === 0}" data-action="player-tab" data-tab="${key}">${label}</button>`).join("")}
+        </div>
+        <div class="player-panel-body">
+          ${tabs.map(([key], index) => `<div class="player-tab-panel ${index === 0 ? "" : "hidden"}" data-panel="${key}" ${key === "episodes" ? 'id="player-episodes"' : ""}>${bodies[key] || ""}</div>`).join("")}
+        </div>
+      </aside>`;
+  }
+
+  function playerCollectionLabel(type) {
+    const found = collectionTypes.find(([value]) => Number(value) === Number(type));
+    return found ? found[1] : "";
+  }
+
+  function playerCollectionType() {
+    const local = (state.detail && state.detail.local) || {};
+    const explicit = Number(state.detail && state.detail.collectionType);
+    if (explicit > 0) return explicit;
+    const cached = Number(local.collection_type);
+    if (cached > 0) return cached;
+    return local.bangumi_name || (state.detail && state.detail.subscribed) ? 3 : 0;
+  }
+
+  function playerControlsTemplate(context) {
+    if (!context) return "";
+    const prefs = playerPrefs();
+    const index = playerCurrentEpisodeIndex(context);
+    const total = playerEpisodeCount(context);
+    const prevDisabled = index <= 0;
+    const nextDisabled = index < 0 || index >= total - 1;
+    const pip = supportsPictureInPicture();
+    const collectionType = playerCollectionType();
+    const collectionLabel = playerCollectionLabel(collectionType);
+    const heartTitle = collectionType ? `收藏状态：${collectionLabel}（点击切换）` : "设置追番 / 收藏状态";
+    const heart = `<button class="circle-icon-btn heart-btn ${collectionType ? "is-active" : ""}" type="button" data-action="player-add-subscription" data-status="${collectionType}" title="${heartTitle}" aria-label="${heartTitle}" aria-pressed="${collectionType ? "true" : "false"}">${heartIcon}</button>`;
+    return `
+      <div class="player-controls">
+        <button class="btn small" type="button" data-action="player-prev" ${prevDisabled ? "disabled" : ""}>⏮ 上一集</button>
+        <button class="btn small" type="button" data-action="player-next" ${nextDisabled ? "disabled" : ""}>下一集 ⏭</button>
+        <span class="player-controls-sep"></span>
+        <select class="player-select" id="player-rate" aria-label="播放倍速">${[0.5, 0.75, 1, 1.25, 1.5, 2].map((rate) => `<option value="${rate}" ${rate === prefs.rate ? "selected" : ""}>倍速 ${rate}x</option>`).join("")}</select>
+        <div class="player-fit-group" role="group" aria-label="画面比例">
+          <button class="seg-btn ${prefs.fit === "contain" ? "active" : ""}" type="button" data-action="player-fit" data-fit="contain" title="适应：完整显示画面">适应</button>
+          <button class="seg-btn ${prefs.fit === "cover" ? "active" : ""}" type="button" data-action="player-fit" data-fit="cover" title="填充：铺满播放器，可能裁切">填充</button>
+          <button class="seg-btn ${prefs.fit === "fill" ? "active" : ""}" type="button" data-action="player-fit" data-fit="fill" title="拉伸：铺满播放器，画面变形">拉伸</button>
+        </div>
+        <button class="btn small" type="button" data-action="player-fullscreen">全屏</button>
+        ${pip ? `<button class="btn small" type="button" data-action="player-pip">画中画</button>` : ""}
+        ${context.kind === "online" ? `<button class="btn small" type="button" data-action="player-reload">重新解析</button>` : ""}
+        <span class="player-controls-sep"></span>
+        ${heart}
       </div>`;
   }
 
@@ -1164,13 +2091,28 @@
       .map((episode) => {
         const entry = local.player[episode] || {};
         const label = formatEpisodeNumber(episode);
-        return { episode: label, path: entry.path || "", title: `${name} EP${label}` };
+        return { episode: label, number: Number(episode) || 0, path: entry.path || "", title: `${name} EP${label}` };
       })
       .filter((entry) => entry.path);
-    return { name, episodes, current: "", currentPath: "" };
+    return {
+      kind: "local",
+      name,
+      episodes,
+      subjectId: Number(state.detail.subjectId) || Number(local.subject_id) || 0,
+      total: Math.floor(Number(state.detail.subject && state.detail.subject.eps) || Number(local.total_episodes) || Number(local.eps) || 0),
+      current: "",
+      currentPath: "",
+      episode: 0,
+    };
   }
 
-  function onlinePlayerContext(roadIndex, episodeIndex) {
+  function currentWatchSubjectId() {
+    return Number(state.detail.subjectId)
+      || Number(state.detail.local && state.detail.local.subject_id)
+      || 0;
+  }
+
+  function onlinePlayerContext(roadIndex, episodeIndex, episodeNumber) {
     const source = state.watch.selected || {};
     return {
       kind: "online",
@@ -1181,6 +2123,8 @@
       roads: state.watch.roads || [],
       roadIndex: Number(roadIndex) || 0,
       episodeIndex: Number(episodeIndex) || 0,
+      episode: Number(episodeNumber) || (Number(episodeIndex) + 1) || 0,
+      subjectId: currentWatchSubjectId(),
     };
   }
 
@@ -1188,6 +2132,8 @@
     const context = detailPlayerContext();
     context.current = formatEpisodeNumber(target.dataset.episode || "");
     context.currentPath = target.dataset.path || "";
+    const entry = (context.episodes || []).find((item) => String(item.path) === String(context.currentPath));
+    context.episode = Number(target.dataset.episode) || (entry && entry.number) || 0;
     openPlayer(target.dataset.path, target.dataset.title, false, context);
   }
 
@@ -1208,10 +2154,212 @@
     return match ? `第 ${formatEpisodeNumber(match[1])} 集` : "";
   }
 
+  function disposePlayerKeys() {
+    if (playerKeyHandler) {
+      document.removeEventListener("keydown", playerKeyHandler);
+      playerKeyHandler = null;
+    }
+  }
+
+  function bindPlayerKeys(video) {
+    disposePlayerKeys();
+    playerKeyHandler = (event) => {
+      const tag = (event.target && event.target.tagName) || "";
+      if (/^(INPUT|SELECT|TEXTAREA)$/.test(tag)) return;
+      if (!document.body.contains(video)) return;
+      // Space must always control playback, even when a button still has
+      // focus after clicking it. Blur the button so its keyup activation does
+      // not fire in addition to our toggle.
+      if (event.key === " " || event.code === "Space") {
+        event.preventDefault();
+        if (event.repeat) return;
+        const active = document.activeElement;
+        if (active && active.tagName === "BUTTON") {
+          try { active.blur(); } catch (_) {}
+        }
+        if (video.paused) video.play().catch(() => {});
+        else video.pause();
+        return;
+      }
+      if (tag === "BUTTON" && event.key === "Enter") return;
+      switch (event.key) {
+        case " ": // handled above; kept for completeness
+          break;
+        case "Escape": {
+          const wrap = video.closest(".player-wrap");
+          if (wrap && wrap.classList.contains("is-pseudo-fullscreen")) {
+            event.preventDefault();
+            wrap.classList.remove("is-pseudo-fullscreen");
+            document.body.classList.remove("player-pseudo-fullscreen");
+            resizePlayerDanmaku();
+          }
+          break;
+        }
+        case "ArrowLeft":
+          event.preventDefault();
+          video.currentTime = Math.max(0, video.currentTime - 5);
+          break;
+        case "ArrowRight":
+          event.preventDefault();
+          video.currentTime = Math.min(video.duration || Infinity, video.currentTime + 5);
+          break;
+        case "ArrowUp":
+          event.preventDefault();
+          video.volume = Math.min(1, video.volume + 0.1);
+          break;
+        case "ArrowDown":
+          event.preventDefault();
+          video.volume = Math.max(0, video.volume - 0.1);
+          break;
+        case "f":
+        case "F":
+          event.preventDefault();
+          togglePlayerFullscreen();
+          break;
+        case "m":
+        case "M":
+          event.preventDefault();
+          video.muted = !video.muted;
+          break;
+        case "p":
+        case "P":
+          event.preventDefault();
+          togglePictureInPicture(video);
+          break;
+      }
+    };
+    document.addEventListener("keydown", playerKeyHandler);
+  }
+
+  async function togglePictureInPicture(video) {
+    if (!video) return;
+    try {
+      if (typeof video.webkitSetPresentationMode === "function" && !document.pictureInPictureEnabled) {
+        const mode = video.webkitPresentationMode;
+        video.webkitSetPresentationMode(mode === "picture-in-picture" ? "inline" : "picture-in-picture");
+        return;
+      }
+      if (document.pictureInPictureElement === video) await document.exitPictureInPicture();
+      else await video.requestPictureInPicture();
+    } catch (err) {
+      toast((err && err.message) || "无法开启画中画", "warn");
+    }
+  }
+
+  async function togglePlayerFullscreen() {
+    const video = document.getElementById("player-video");
+    if (!video) return;
+    // Fullscreen the wrapper rather than the <video> element so the canvas
+    // danmaku layer stays visible. The native iOS video fullscreen API cannot
+    // render overlays, so a fixed-position fallback is used when the browser
+    // does not allow element fullscreen.
+    const wrap = video.closest(".player-wrap") || video;
+    if (wrap.classList.contains("is-pseudo-fullscreen")) {
+      wrap.classList.remove("is-pseudo-fullscreen");
+      document.body.classList.remove("player-pseudo-fullscreen");
+      resizePlayerDanmaku();
+      return;
+    }
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+        return;
+      }
+      if (wrap.requestFullscreen) {
+        await wrap.requestFullscreen();
+        resizePlayerDanmaku();
+        return;
+      }
+    } catch (_) {}
+    wrap.classList.add("is-pseudo-fullscreen");
+    document.body.classList.add("player-pseudo-fullscreen");
+    resizePlayerDanmaku();
+  }
+
+  function resizePlayerDanmaku() {
+    const layer = state.danmakuLayer;
+    if (!layer) return;
+    requestAnimationFrame(() => {
+      try { layer.resize(); } catch (_) {}
+    });
+    setTimeout(() => {
+      try { layer.resize(); } catch (_) {}
+    }, 120);
+  }
+
+  document.addEventListener("fullscreenchange", resizePlayerDanmaku);
+  document.addEventListener("webkitfullscreenchange", resizePlayerDanmaku);
+  // If the user used the browser's native <video> fullscreen button, switch
+  // the fullscreen target to the wrapper so the danmaku canvas stays visible.
+  document.addEventListener("fullscreenchange", () => {
+    const video = document.getElementById("player-video");
+    if (!video || document.fullscreenElement !== video) return;
+    const wrap = video.closest(".player-wrap");
+    if (wrap && wrap.requestFullscreen) {
+      wrap.requestFullscreen().catch(() => {
+        toast("当前浏览器不支持带弹幕的原生全屏，请使用播放器控制栏的全屏按钮", "warn", 5200);
+      });
+    }
+  });
+
+  async function stepPlayer(delta) {
+    const context = state.playerContext;
+    if (!context) return;
+    if (context.kind === "online") {
+      const road = (context.roads || [])[context.roadIndex] || {};
+      const index = Number(context.episodeIndex) || 0;
+      const next = index + delta;
+      if (next < 0 || next >= (road.urls || []).length) return;
+      await playWatchEpisode(context.roadIndex, next);
+      return;
+    }
+    const episodes = Array.isArray(context.episodes) ? context.episodes : [];
+    if (!episodes.length) return;
+    const index = playerCurrentEpisodeIndex(context);
+    const next = index < 0 ? (delta > 0 ? 0 : episodes.length - 1) : index + delta;
+    const entry = episodes[next];
+    if (!entry || !entry.path) return;
+    const label = formatEpisodeNumber(entry.episode || next + 1);
+    openPlayer(entry.path, entry.title || `第 ${label} 集`, false, { ...context, current: label, currentPath: entry.path, episode: Number(entry.number) || Number(entry.episode) || next + 1 });
+  }
+
+  function bindPlayerEpisodeControls() {
+    const roadSelect = document.getElementById("player-road-select");
+    if (roadSelect) {
+      roadSelect.addEventListener("change", () => {
+        const current = state.playerContext;
+        if (!current || current.kind !== "online") return;
+        const roadIndex = Number(roadSelect.value) || 0;
+        const road = (current.roads || [])[roadIndex] || {};
+        const episodeIndex = Math.min(Number(current.episodeIndex) || 0, Math.max(0, (road.urls || []).length - 1));
+        playWatchEpisode(roadIndex, episodeIndex);
+      });
+    }
+    const sourceSelect = document.getElementById("player-source-select");
+    if (sourceSelect) {
+      sourceSelect.addEventListener("change", () => {
+        const current = state.playerContext;
+        if (!current || current.kind !== "online") return;
+        switchWatchSource(Number(sourceSelect.value), { episodeIndex: Number(current.episodeIndex) || 0 });
+      });
+    }
+  }
+
+  function refreshPlayerEpisodePanel() {
+    const panel = document.getElementById("player-episodes");
+    const context = state.playerContext;
+    if (!panel || !context) return;
+    panel.innerHTML = context.kind === "online"
+      ? onlineEpisodeListTemplate(context)
+      : localEpisodeListTemplate(context);
+    bindPlayerEpisodeControls();
+  }
+
   function openPlayer(path, title, absolute = false, context = null) {
     stopVideoPlayback();
     modalBody.classList.add("player-mode");
     state.playerContext = context && (context.kind === "online" || Array.isArray(context.episodes)) ? context : null;
+    const prefs = playerPrefs();
     const episodeLabel = playerEpisodeLabel(title);
     const episodeBadge = episodeLabel ? `<span class="badge good">${esc(episodeLabel)}</span>` : "";
     const contextBadge = !state.playerContext ? "" : state.playerContext.kind === "online"
@@ -1224,17 +2372,57 @@
     }
     const isHLS = /\.m3u8(\?|$)/i.test(src);
     const localPath = !absolute || /^\/(?:bangumi|kazumi-files)\//.test(path) ? path : "";
-    const localButton = localPath ? `<button class="btn small" data-action="play-local-player" data-path="${esc(localPath)}">本地播放器</button>` : "";
+    const localButton = localPath ? `<button class="btn small" type="button" data-action="play-local-player" data-path="${esc(localPath)}">本地播放器</button>` : "";
+    const panel = playerPanelTemplate(state.playerContext);
     modalBody.innerHTML = `
-      <div class="panel-head player-head"><button class="btn small" data-action="player-back">← 返回</button><h2>${esc(title || "播放")}</h2>${episodeBadge}${contextBadge}<div class="spacer"></div>${localButton}<button class="btn small" data-action="player-open-window" data-src="${esc(src)}">新窗口打开</button></div>
-      <video class="player" id="player-video" controls autoplay></video>
-      <p class="muted small">${isHLS ? "HLS 流媒体需要浏览器支持；已尝试使用 hls.js。" : "浏览器不支持的格式（如 MKV）请使用新窗口打开或本地播放器。"}</p>
-      <div class="panel player-fallback hidden" id="player-fallback"></div>
-      ${playerEpisodesTemplate(state.playerContext)}
+      <div class="player-page">
+        <div class="player-page-head">
+          <button class="btn small" type="button" data-action="player-back">← 返回</button>
+          <div class="player-head-info">
+            <h2>${esc(title || "播放")}</h2>
+            <div class="player-head-badges">${episodeBadge}${contextBadge}</div>
+          </div>
+          <div class="spacer"></div>
+          <div class="player-head-actions">
+            ${localButton}
+            <button class="btn small" type="button" data-action="player-open-window" data-src="${esc(src)}">新窗口打开</button>
+          </div>
+        </div>
+        <div class="player-layout ${panel ? "" : "no-panel"}">
+          <div class="player-main">
+            <div class="player-wrap"><video class="player" id="player-video" controls controlslist="nofullscreen nodownload noremoteplayback" autoplay playsinline preload="metadata"></video></div>
+            ${playerControlsTemplate(state.playerContext)}
+            <div class="player-meta">${isHLS ? "HLS 流媒体需要浏览器支持；已尝试使用 hls.js。" : "浏览器不支持的格式（如 MKV）请使用新窗口打开或本地播放器。"}</div>
+            <div class="panel player-fallback hidden" id="player-fallback"></div>
+          </div>
+          ${panel}
+        </div>
+      </div>
     `;
     if (!modal.open && !modal.hasAttribute("open")) openDialog(modal);
     const video = document.getElementById("player-video");
     if (!video) return;
+    video.style.objectFit = prefs.fit;
+    const rateSelect = document.getElementById("player-rate");
+    if (rateSelect) {
+      rateSelect.addEventListener("change", () => {
+        const rate = Number(rateSelect.value) || 1;
+        try { video.playbackRate = rate; } catch (_) {}
+        savePlayerPrefs({ rate });
+      });
+      if (prefs.rate !== 1) {
+        video.addEventListener("loadedmetadata", () => { try { video.playbackRate = prefs.rate; } catch (_) {} }, { once: true });
+      }
+    }
+    bindPlayerEpisodeControls();
+    const playerWrap = modalBody.querySelector(".player-wrap");
+    if (playerWrap) {
+      state.danmakuLayer = new DanmakuLayer(video, playerWrap);
+      bindDanmakuSettings();
+      loadPlayerDanmaku(state.playerContext);
+    }
+    resetPlayerComments(state.playerContext);
+    bindPlayerKeys(video);
     const attach = () => {
       const onError = () => {
         try {
@@ -1276,6 +2464,395 @@
       return;
     }
     attach();
+  }
+
+  function bindDanmakuSettings() {
+    const layer = state.danmakuLayer;
+    if (!layer) return;
+    const font = document.getElementById("dm-font");
+    const opacity = document.getElementById("dm-opacity");
+    const speed = document.getElementById("dm-speed");
+    if (font) {
+      font.addEventListener("input", () => {
+        const value = Number(font.value) || 22;
+        layer.setConfig({ fontSize: value });
+        const label = document.getElementById("dm-font-value");
+        if (label) label.textContent = `${value} px`;
+      });
+    }
+    if (opacity) {
+      opacity.addEventListener("input", () => {
+        const value = Math.min(100, Math.max(20, Number(opacity.value) || 80));
+        layer.setConfig({ opacity: value / 100 });
+        const label = document.getElementById("dm-opacity-value");
+        if (label) label.textContent = `${value}%`;
+      });
+    }
+    if (speed) {
+      speed.addEventListener("input", () => {
+        const value = Number(speed.value) || 10;
+        layer.setConfig({ speed: value });
+        const label = document.getElementById("dm-speed-value");
+        if (label) label.textContent = `${value} 秒`;
+      });
+    }
+  }
+
+  function setDanmakuDesc(text) {
+    const desc = document.getElementById("dm-desc");
+    if (desc) desc.textContent = text || "";
+  }
+
+  async function loadPlayerDanmaku(context, force = false) {
+    const layer = state.danmakuLayer;
+    if (!layer) return;
+    if (!context) {
+      setDanmakuDesc("当前页面无法加载弹幕");
+      return;
+    }
+    const subjectId = Number(context.subjectId) || 0;
+    const episode = Math.max(0, Math.floor(Number(context.episode) || 0));
+    if (!subjectId || !episode) {
+      setDanmakuDesc(subjectId ? "缺少分集编号，可手动选择弹幕源" : "缺少 Bangumi 条目 ID，可手动选择弹幕源");
+      return;
+    }
+    const key = `${subjectId}:${episode}`;
+    if (!force && state.danmakuLoadedFor === key) return;
+    state.danmakuLoadedFor = key;
+    setDanmakuDesc("正在加载弹幕…");
+    try {
+      const query = new URLSearchParams({ bangumiId: String(subjectId), episode: String(episode) });
+      if (context.name) query.set("keyword", context.name);
+      const payload = await api(`/api/danmaku?${query.toString()}`, { timeout: 20000 });
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      layer.load(items);
+      if (items.length) {
+        setDanmakuDesc(`共 ${items.length} 条`);
+      } else if (payload.reason === "dandan_bangumi_not_found") {
+        setDanmakuDesc("自动匹配未找到弹幕，可手动选择弹幕源");
+      } else {
+        setDanmakuDesc("这一集还没有弹幕，可手动选择其他弹幕源");
+      }
+    } catch (err) {
+      state.danmakuLoadedFor = "";
+      setDanmakuDesc("弹幕加载失败");
+      toast(`弹幕加载失败：${err.message || String(err)}`, "warn", 5200);
+    }
+  }
+
+  function resetPlayerComments(context) {
+    const episode = Math.max(0, Math.floor(Number(context && context.episode) || 0));
+    state.playerComments = {
+      episode,
+      loaded: false,
+      ascending: false,
+      items: [],
+      info: null,
+      episodes: null,
+      picker: false,
+      loading: false,
+      subjectId: Number(context && context.subjectId) || 0,
+    };
+    const panel = document.getElementById("player-comments");
+    if (panel) panel.innerHTML = `<div class="player-empty muted small">打开「评论」标签后加载本集评论。</div>`;
+  }
+
+  function commentUser(user) {
+    user = user || {};
+    return user.nickname || user.username || "匿名";
+  }
+
+  function commentAvatar(item) {
+    const user = (item && item.user) || {};
+    const cover = coverURL(user.cover || user.avatar || "");
+    if (cover) {
+      return `<img class="avatar" src="${esc(cover)}" referrerpolicy="no-referrer" loading="lazy" alt="" onerror="this.style.display='none'" />`;
+    }
+    return `<div class="avatar avatar-fallback">${esc(commentUser(user).slice(0, 1) || "?")}</div>`;
+  }
+
+  function commentReplies(items) {
+    items = Array.isArray(items) ? items : [];
+    if (!items.length) return "";
+    return `<div class="comment-replies">${items.map((reply) => `
+      <div class="comment-reply">
+        <span class="comment-reply-user">${esc(commentUser(reply.user))}</span>
+        <span class="comment-reply-text">${esc(reply.content || reply.comment || "")}</span>
+      </div>`).join("")}</div>`;
+  }
+
+  function renderPlayerComments() {
+    const panel = document.getElementById("player-comments");
+    if (!panel) return;
+    const data = state.playerComments;
+    if (!data.subjectId) {
+      panel.innerHTML = `<div class="player-empty muted small">缺少 Bangumi 条目 ID，无法加载分集评论。</div>`;
+      return;
+    }
+    if (data.picker) {
+      const episodes = Array.isArray(data.episodes) ? data.episodes : [];
+      panel.innerHTML = `
+        <div class="ep-comments-head">
+          <div class="grow"><b>选择分集</b><div class="muted small">共 ${episodes.length} 集</div></div>
+          <button class="btn small ghost" type="button" data-action="comment-episode-picker">返回评论</button>
+        </div>
+        <div class="ep-list">${episodes.length ? episodes.map((item, index) => {
+          const number = Number(item.episode || item.sort || index + 1);
+          const title = item.name_cn || item.name || `第 ${formatEpisodeNumber(number)} 集`;
+          return `<button class="ep-row ${Math.floor(number) === data.episode ? "is-current" : ""}" type="button" data-action="comment-episode" data-episode="${esc(Math.floor(number) || index + 1)}">
+            <span class="ep-row-body"><span class="ep-row-name">${esc(title)}</span><span class="ep-row-sub">第 ${esc(formatEpisodeNumber(number))} 集</span></span>
+            <span class="ep-row-icon">›</span>
+          </button>`;
+        }).join("") : emptyState("◌", "没有可用的分集列表")}</div>`;
+      return;
+    }
+    if (data.loading) {
+      panel.innerHTML = `<div class="player-empty"><span class="spin"></span> 正在加载评论…</div>`;
+      return;
+    }
+    const info = data.info || {};
+    const subtitle = [info.name_cn || info.name, info.air_date].filter(Boolean).join(" · ");
+    const items = (data.items || []).slice().sort((a, b) => {
+      const left = Number(a.created_at || a.createdAt || 0);
+      const right = Number(b.created_at || b.createdAt || 0);
+      return data.ascending ? left - right : right - left;
+    });
+    const header = `
+      <div class="ep-comments-head">
+        <div class="grow">
+          <b>第 ${esc(formatEpisodeNumber(data.episode || 1))} 集</b>
+          <div class="muted small">${esc(subtitle || "本集评论")}</div>
+        </div>
+        <button class="btn small ghost" type="button" data-action="comment-episode-picker">切换分集</button>
+        <button class="btn small ghost" type="button" data-action="comment-sort">${data.ascending ? "正序" : "倒序"}</button>
+      </div>`;
+    if (!items.length) {
+      panel.innerHTML = `${header}<div class="player-empty"><div class="muted small" style="margin-bottom:10px">这一集还没有评论</div><button class="btn small" type="button" data-action="comment-refresh">重新加载</button></div>`;
+      return;
+    }
+    panel.innerHTML = `${header}<div class="comment-list">${items.map((item) => `
+      <div class="comment-row fade-in">
+        ${commentAvatar(item)}
+        <div class="grow" style="flex:1;min-width:0">
+          <div class="title">${esc(commentUser(item.user))}</div>
+          <div class="comment-text">${esc(item.content || item.comment || "")}</div>
+          ${commentReplies(item.replies)}
+          <div class="sub">${esc(formatTime(item.created_at || item.createdAt || 0))}</div>
+        </div>
+      </div>`).join("")}</div>`;
+  }
+
+  async function ensurePlayerComments(force = false) {
+    const context = state.playerContext;
+    if (!context) return;
+    const data = state.playerComments;
+    const subjectId = Number(context.subjectId) || Number(data.subjectId) || 0;
+    const episode = Math.max(1, Math.floor(Number(context.episode) || Number(data.episode) || 1));
+    data.subjectId = subjectId;
+    if (!subjectId) {
+      data.loaded = true;
+      renderPlayerComments();
+      return;
+    }
+    if (!force && data.loaded && data.episode === episode) {
+      renderPlayerComments();
+      return;
+    }
+    data.episode = episode;
+    data.picker = false;
+    data.loading = true;
+    renderPlayerComments();
+    try {
+      const payload = await api(`/api/kazumi/subject/${subjectId}/episode-comments?episode=${episode}`, { timeout: 20000 });
+      data.items = Array.isArray(payload.items) ? payload.items : [];
+      data.info = payload.episode || null;
+      data.loaded = true;
+      data.loading = false;
+    } catch (err) {
+      data.loading = false;
+      data.loaded = true;
+      data.items = [];
+      data.info = null;
+      const panel = document.getElementById("player-comments");
+      if (panel) {
+        panel.innerHTML = `<div class="player-empty"><div class="muted small" style="margin-bottom:10px">评论获取失败：${esc(err.message || String(err))}</div><button class="btn small" type="button" data-action="comment-refresh">重试</button></div>`;
+      }
+      return;
+    }
+    renderPlayerComments();
+  }
+
+  async function toggleCommentEpisodePicker() {
+    const data = state.playerComments;
+    if (data.picker) {
+      data.picker = false;
+      renderPlayerComments();
+      return;
+    }
+    if (!data.subjectId) {
+      renderPlayerComments();
+      return;
+    }
+    if (!data.episodes) {
+      try {
+        const payload = await api(`/api/kazumi/subject/${data.subjectId}/episodes`, { timeout: 20000 });
+        data.episodes = Array.isArray(payload.items) ? payload.items : [];
+      } catch (err) {
+        toast(`分集列表加载失败：${err.message || String(err)}`, "warn", 5200);
+        return;
+      }
+    }
+    data.picker = true;
+    renderPlayerComments();
+  }
+
+  async function selectCommentEpisode(episode) {
+    const data = state.playerComments;
+    data.episode = Math.max(1, Number(episode) || 1);
+    data.picker = false;
+    data.loaded = false;
+    if (state.playerContext) state.playerContext.episode = data.episode;
+    await ensurePlayerComments(true);
+  }
+
+  function ensureDanmakuSourceDialog() {
+    if (danmakuSourceDialog) return danmakuSourceDialog;
+    const dialog = document.createElement("dialog");
+    dialog.className = "dialog";
+    dialog.innerHTML = `
+      <div class="dialog-card" style="max-width:620px;max-height:84vh;overflow:auto">
+        <button class="modal-close" type="button" data-action="danmaku-source-close" aria-label="关闭">×</button>
+        <h2 id="danmaku-source-title">选择弹幕源</h2>
+        <p class="muted small" id="danmaku-source-desc"></p>
+        <div id="danmaku-source-body"></div>
+      </div>`;
+    document.body.append(dialog);
+    danmakuSourceDialog = dialog;
+    return dialog;
+  }
+
+  function renderDanmakuSourceDialog() {
+    const dialog = ensureDanmakuSourceDialog();
+    const data = state.danmakuSource;
+    const title = dialog.querySelector("#danmaku-source-title");
+    const desc = dialog.querySelector("#danmaku-source-desc");
+    const body = dialog.querySelector("#danmaku-source-body");
+    if (title) title.textContent = ["选择弹幕源", "选择番剧", "选择分集"][data.step] || "选择弹幕源";
+    if (desc) desc.textContent = data.step === 1 ? data.keyword : data.step === 2 && data.anime ? data.anime.animeTitle : "";
+    if (!body) return;
+    if (data.step === 0) {
+      body.innerHTML = `
+        <div class="searchbox" style="margin-bottom:12px"><input id="danmaku-source-keyword" type="search" placeholder="输入番剧名称…" value="${esc(data.keyword || "")}" /></div>
+        <div class="dialog-actions" style="justify-content:flex-end">
+          <button class="btn ghost" type="button" data-action="danmaku-source-close">取消</button>
+          <button class="btn primary" type="button" data-action="danmaku-source-search">搜索</button>
+        </div>`;
+      const input = body.querySelector("#danmaku-source-keyword");
+      if (input) {
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            searchDanmakuSource();
+          }
+        });
+        setTimeout(() => { try { input.focus(); } catch (_) {} }, 30);
+      }
+      return;
+    }
+    if (data.step === 1) {
+      const items = Array.isArray(data.animes) ? data.animes : [];
+      body.innerHTML = `
+        <div class="ep-list">${items.length ? items.map((item) => `
+          <button class="ep-row" type="button" data-action="danmaku-source-anime" data-id="${esc(item.animeId)}" data-title="${esc(item.animeTitle || "")}">
+            <span class="ep-row-body"><span class="ep-row-name">${esc(item.animeTitle || "")}</span><span class="ep-row-sub">${esc(item.typeDescription || "")}${item.episodeCount ? ` · ${esc(item.episodeCount)} 集` : ""}</span></span>
+            <span class="ep-row-icon">›</span>
+          </button>`).join("") : emptyState("⌕", "没有找到匹配的番剧")}</div>
+        <div class="dialog-actions" style="justify-content:flex-start">
+          <button class="btn ghost" type="button" data-action="danmaku-source-back">返回搜索</button>
+        </div>`;
+      return;
+    }
+    const items = Array.isArray(data.episodes) ? data.episodes : [];
+    body.innerHTML = `
+      <div class="ep-list">${items.length ? items.map((item, index) => `
+        <button class="ep-row" type="button" data-action="danmaku-source-episode" data-id="${esc(item.episodeId)}" data-title="${esc(item.episodeTitle || `第 ${index + 1} 话`)}">
+          <span class="ep-row-body"><span class="ep-row-name">${esc(item.episodeTitle || `第 ${index + 1} 话`)}</span><span class="ep-row-sub">弹幕 ID ${esc(item.episodeId)}</span></span>
+          <span class="ep-row-icon">›</span>
+        </button>`).join("") : emptyState("◌", "这部番剧没有分集弹幕")}</div>
+      <div class="dialog-actions" style="justify-content:flex-start">
+        <button class="btn ghost" type="button" data-action="danmaku-source-back">返回番剧</button>
+      </div>`;
+  }
+
+  function openDanmakuSourceDialog() {
+    const context = state.playerContext || {};
+    state.danmakuSource = {
+      step: 0,
+      keyword: context.name || (state.detail && state.detail.name) || "",
+      animes: [],
+      anime: null,
+      episodes: [],
+    };
+    renderDanmakuSourceDialog();
+    openDialog(ensureDanmakuSourceDialog());
+  }
+
+  async function searchDanmakuSource() {
+    const input = document.getElementById("danmaku-source-keyword");
+    const keyword = (input && input.value || state.danmakuSource.keyword || "").trim();
+    if (!keyword) {
+      toast("请输入番剧名称", "warn");
+      return;
+    }
+    const data = state.danmakuSource;
+    data.keyword = keyword;
+    data.step = 1;
+    data.animes = [];
+    const body = danmakuSourceDialog && danmakuSourceDialog.querySelector("#danmaku-source-body");
+    if (body) body.innerHTML = `<div class="player-empty"><span class="spin"></span> 正在检索弹幕源…</div>`;
+    try {
+      const payload = await api(`/api/danmaku/search?keyword=${encodeURIComponent(keyword)}`, { timeout: 20000 });
+      data.animes = Array.isArray(payload.items) ? payload.items : [];
+      renderDanmakuSourceDialog();
+    } catch (err) {
+      data.step = 0;
+      renderDanmakuSourceDialog();
+      toast(`弹幕源检索失败：${err.message || String(err)}`, "warn", 5200);
+    }
+  }
+
+  async function loadDanmakuSourceEpisodes(animeId, title) {
+    const data = state.danmakuSource;
+    const anime = (data.animes || []).find((item) => String(item.animeId) === String(animeId)) || { animeId, animeTitle: title };
+    data.anime = anime;
+    data.step = 2;
+    data.episodes = [];
+    const body = danmakuSourceDialog && danmakuSourceDialog.querySelector("#danmaku-source-body");
+    if (body) body.innerHTML = `<div class="player-empty"><span class="spin"></span> 正在获取分集…</div>`;
+    try {
+      const payload = await api(`/api/danmaku/episodes?animeId=${encodeURIComponent(animeId)}`, { timeout: 20000 });
+      data.episodes = Array.isArray(payload.items) ? payload.items : [];
+      renderDanmakuSourceDialog();
+    } catch (err) {
+      data.step = 1;
+      renderDanmakuSourceDialog();
+      toast(`获取分集失败：${err.message || String(err)}`, "warn", 5200);
+    }
+  }
+
+  async function applyDanmakuSourceEpisode(episodeId, title) {
+    const layer = state.danmakuLayer;
+    if (!layer) return;
+    try {
+      const payload = await api(`/api/danmaku/episode?episodeId=${encodeURIComponent(episodeId)}`, { timeout: 20000 });
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      layer.load(items);
+      setDanmakuDesc(`共 ${items.length} 条${title ? ` · ${title}` : ""}`);
+      toast(`已切换弹幕源，共 ${items.length} 条`, "good");
+      closeDialog(ensureDanmakuSourceDialog());
+    } catch (err) {
+      toast(`弹幕加载失败：${err.message || String(err)}`, "warn", 5200);
+    }
   }
 
   async function deleteShow(name) {
@@ -1373,8 +2950,11 @@
         showNotice("导入完成", payload.message || "缓存数据已导入", "good");
         state.recommend.cache = {};
         state.recommend.categoriesLoaded = false;
+        state.recommend.exhausted = false;
         state.timeline.days = [];
         state.timeline.day = "";
+        state.timeline.seasonCache = {};
+        state.timeline.collectionsLoaded = false;
         detailMemory.clear();
         await renderRoute(false);
       } catch (err) {
@@ -1509,6 +3089,7 @@
         const payload = await uploadArchive("/api/admin/kazumi/downloads/import", file);
         showNotice("导入完成", payload.message || "下载库已导入", "good");
         state.subscriptions = [];
+        state.timeline.collectionsLoaded = false;
         state.files.loaded = false;
         state.files.tasks = [];
         state.files.files = [];
@@ -1554,9 +3135,12 @@
         showNotice("导入完成", payload.message || "Kazumi 缓存已导入", "good");
         state.timeline.days = [];
         state.timeline.day = "";
+        state.timeline.seasonCache = {};
+        state.timeline.collectionsLoaded = false;
         state.recommend.cache = {};
         state.recommend.subjects = [];
         state.recommend.categoriesLoaded = false;
+        state.recommend.exhausted = false;
         await renderRoute(false);
       } catch (err) {
         showNotice("导入失败", err.message || String(err), "bad");
@@ -1753,11 +3337,12 @@
           </div>
           ${items.length ? `<div class="grid card-grid">${items.map((item, index) => {
             const installed = Number(item.installed_count || (Array.isArray(item.installed_episodes) ? item.installed_episodes.length : 0) || 0);
-            const downloaded = !!item.downloaded;
+            const downloadedCount = Number(item.downloaded_count || (Array.isArray(item.downloaded_episodes) ? item.downloaded_episodes.length : 0) || (Array.isArray(item.kazumi_episodes) ? item.kazumi_episodes.length : 0) || 0);
+            const downloaded = downloadedCount > 0 || !!item.downloaded;
             const badges = [];
             if (item.followed) badges.push(`<span class="badge ${installed > 0 ? "good" : "warn"}">已装 ${installed} 集</span>`);
             else badges.push('<span class="badge muted">未订阅</span>');
-            if (downloaded) badges.push('<span class="badge good">已缓存</span>');
+            if (downloaded) badges.push(`<span class="badge good">已下载 ${downloadedCount || ""} 集</span>`);
             return `
             <article class="show-card" data-action="open-calendar-item" data-name="${esc(item.name)}" data-cover="${esc(item.cover || "")}" data-day="${esc(item.update_day || "")}" data-list-day="${esc(day)}" data-card-index="${index}" data-episode="${Number(item.episode || 0)}" data-subtitles="${esc((item.subtitle_group || []).join(","))}" data-status="${Number(item.status || 0)}">
               <div class="cover-wrap">
@@ -1814,6 +3399,54 @@
 
 
   // ---------- kazumi timeline / recommend ----------
+  const SEASON_NAMES = ["冬季", "春季", "夏季", "秋季"];
+  const SEASON_MONTHS = ["1 — 3 月", "4 — 6 月", "7 — 9 月", "10 — 12 月"];
+
+  function seasonKeyOf(date = new Date()) {
+    const quarter = Math.floor(date.getMonth() / 3) + 1;
+    return `${date.getFullYear()}-${quarter}`;
+  }
+
+  function parseSeasonKey(key) {
+    const match = /^(\d{4})-([1-4])$/.exec(String(key || ""));
+    if (!match) return null;
+    return { year: Number(match[1]), quarter: Number(match[2]) };
+  }
+
+  function seasonLabel(key) {
+    const parsed = parseSeasonKey(key);
+    if (!parsed) return "当季新番";
+    return `${parsed.year}年${SEASON_NAMES[parsed.quarter - 1]}`;
+  }
+
+  function seasonMonths(key) {
+    const parsed = parseSeasonKey(key);
+    return parsed ? SEASON_MONTHS[parsed.quarter - 1] : "";
+  }
+
+  function isCurrentSeason(key) {
+    return key === seasonKeyOf();
+  }
+
+  function currentWeekdayCode() {
+    return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date().getDay()];
+  }
+
+  function timelineSortLabel(sort) {
+    if (Number(sort) === 1) return "默认顺序";
+    if (Number(sort) === 2) return "评分优先";
+    return "热度优先";
+  }
+
+  function downloadedEpisodeCount(item) {
+    return Number(
+      item.downloaded_count ||
+      (Array.isArray(item.downloaded_episodes) ? item.downloaded_episodes.length : 0) ||
+      (Array.isArray(item.kazumi_episodes) ? item.kazumi_episodes.length : 0) ||
+      0
+    );
+  }
+
   function kazumiCard(item, index = -1) {
     const name = item.name_cn || item.name || "未知番剧";
     const cover = coverURL(item.cover);
@@ -1821,11 +3454,13 @@
     const scoreText = score > 0 ? score.toFixed(1) : "暂无评分";
     const tags = (item.meta_tags || []).slice(0, 2).join(" · ");
     const badgeClass = score >= 7.5 ? "good" : score > 0 ? "" : "muted";
+    const downloaded = downloadedEpisodeCount(item);
     return `
       <article class="show-card" data-action="open-kazumi-subject" data-id="${esc(item.id)}" data-card-index="${index}">
         <div class="cover-wrap">
           <div class="cover-fallback">${esc(name.slice(0, 1))}</div>
           ${coverImgTag(cover, name, "cover", "", index >= 0 && index < 8)}
+          ${downloaded ? `<span class="cover-download-badge">已下载 ${downloaded} 集</span>` : ""}
         </div>
         <div class="show-meta">
           <div class="show-name">${esc(name)}</div>
@@ -1834,60 +3469,286 @@
       </article>`;
   }
 
+  // BangumiTimelineCard: horizontal card with an 88px cover, episode/tag
+  // metadata, a rating pill and an "在追" bookmark, matching KazumiWeb.
+  let timelineStatusSets = { watching: new Set(), watched: new Set(), abandoned: new Set() };
+
+  function timelineCard(item, index = -1) {
+    const name = item.name_cn || item.name || "未知番剧";
+    const cover = coverURL(item.cover);
+    const score = Number(item.score || 0);
+    const scoreText = score > 0 ? score.toFixed(1) : "暂无评分";
+    const badgeClass = score >= 7.5 ? "good" : score > 0 ? "" : "muted";
+    const meta = [];
+    const epMatch = /^\s*([1-9]\d*)\s*[话話集]/.exec(String(item.info || ""));
+    if (epMatch) meta.push(`${epMatch[1]} 话`);
+    if (!meta.length && item.date) meta.push(String(item.date).slice(5));
+    for (const raw of item.meta_tags || []) {
+      const tag = String(raw || "").trim();
+      if (tag && !meta.includes(tag)) meta.push(tag);
+    }
+    if (!meta.length && item.name && item.name !== name) meta.push(item.name);
+    const metaText = meta.slice(0, 3).join(" · ");
+    const watching = timelineStatusSets.watching.has(Number(item.id));
+    const downloaded = downloadedEpisodeCount(item);
+    const watchers = Number(item.watchers || 0);
+    return `
+      <article class="tl-card" data-action="open-kazumi-subject" data-id="${esc(item.id)}" data-card-index="${index}">
+        <div class="tl-cover-wrap">
+          <div class="tl-cover-fallback">${esc(name.slice(0, 1))}</div>
+          ${coverImgTag(cover, name, "tl-cover", "", index >= 0 && index < 8)}
+          ${downloaded ? `<span class="cover-download-badge">已下载 ${downloaded} 集</span>` : ""}
+        </div>
+        <div class="tl-body">
+          <div class="tl-title">${esc(name)}</div>
+          ${metaText ? `<div class="tl-meta">${esc(metaText)}</div>` : ""}
+          <div class="tl-foot">
+            <span class="badge ${badgeClass}">${esc(scoreText)}</span>
+            ${watching ? '<span class="badge good">在追</span>' : ""}
+            <span class="spacer"></span>
+            ${watchers > 0 ? `<span class="muted small">${watchers.toLocaleString("zh-CN")} 人关注</span>` : ""}
+          </div>
+        </div>
+      </article>`;
+  }
+
+  function timelineCollectionSets() {
+    const watching = new Set();
+    const watched = new Set();
+    const abandoned = new Set();
+    for (const item of state.subscriptions || []) {
+      const subjectID = Number(item.subject_id || 0);
+      if (!subjectID) continue;
+      const type = Number(item.collection_type || 3);
+      if (type === 3) watching.add(subjectID);
+      else if (type === 2) watched.add(subjectID);
+      else if (type === 5) abandoned.add(subjectID);
+    }
+    return { watching, watched, abandoned };
+  }
+
+  function timelineFilterCount() {
+    return [state.timeline.filterAbandoned, state.timeline.filterWatched, state.timeline.filterOnlyWatching].filter(Boolean).length;
+  }
+
+  function sortTimelineItems(items) {
+    const list = (items || []).slice();
+    const sort = Number(state.timeline.sort || 3);
+    if (sort === 1) list.sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
+    else if (sort === 2) list.sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
+    else list.sort((a, b) => Number(b.watchers || b.total || 0) - Number(a.watchers || a.total || 0));
+    return list;
+  }
+
+  function filterTimelineItems(items, sets = timelineStatusSets) {
+    let list = items || [];
+    if (state.timeline.filterAbandoned) list = list.filter((item) => !sets.abandoned.has(Number(item.id)));
+    if (state.timeline.filterWatched) list = list.filter((item) => !sets.watched.has(Number(item.id)));
+    if (state.timeline.filterOnlyWatching) list = list.filter((item) => sets.watching.has(Number(item.id)));
+    return list;
+  }
+
+  function ensureTimelineDay() {
+    const days = state.timeline.days || [];
+    if (!days.length) return;
+    if (days.some((day) => day.weekday === state.timeline.day)) return;
+    const today = currentWeekdayCode();
+    const preferred = isCurrentSeason(state.timeline.season)
+      ? days.find((day) => day.weekday === today)
+      : null;
+    const fallback = days.find((day) => (day.items || []).length) || days[0];
+    state.timeline.day = (preferred || fallback).weekday;
+  }
+
+  function loadTimelineCollections() {
+    if (state.subscriptions.length || state.timeline.collectionsLoaded) return;
+    state.timeline.collectionsLoaded = true;
+    api("/api/index/index").then((payload) => {
+      if (Array.isArray(payload.data)) state.subscriptions = payload.data;
+      if (state.route === "timeline") renderTimelineContent();
+    }).catch(() => {
+      state.timeline.collectionsLoaded = false;
+    });
+  }
+
   async function renderKazumiTimeline(force = false) {
     setActions(`<button class="btn" data-action="refresh">刷新</button><button class="btn" data-action="kazumi-browse-refresh">更新缓存</button><button class="btn" data-action="export-browse-cache">导出缓存</button><button class="btn" data-action="import-browse-cache">导入缓存</button><button class="btn" data-action="kazumi-browse-clear">清除缓存</button>`);
-    const hasCache = state.timeline.days.length > 0;
-    if (hasCache) renderTimelineContent();
-    const url = force ? "/api/kazumi/timeline?refresh=1" : "/api/kazumi/timeline";
-    if (!hasCache || force) {
-      if (!hasCache) view.innerHTML = loadingCards(12);
-      try {
-        const payload = await api(url, { timeout: 12000 });
-        if (state.route !== "timeline") return;
-        state.timeline.days = payload.days || [];
-        const today = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date().getDay()];
-        if (!state.timeline.day || !state.timeline.days.some((day) => day.weekday === state.timeline.day)) {
-          state.timeline.day = today;
-        }
-        renderTimelineContent();
-      } catch (err) {
-        if (state.route !== "timeline") return;
-        if (!hasCache) view.innerHTML = emptyState("!", err.message || String(err));
-      }
+    if (!state.timeline.season) state.timeline.season = seasonKeyOf();
+    loadTimelineCollections();
+    const key = state.timeline.season;
+    const cached = state.timeline.seasonCache[key];
+    if (cached && cached.length && !force) {
+      state.timeline.days = cached;
+      ensureTimelineDay();
+      renderTimelineContent();
+      if (isCurrentSeason(key)) refreshTimelineSilently(key);
       return;
     }
-    api("/api/kazumi/timeline", { timeout: 12000 }).then((payload) => {
-      if (state.route !== "timeline") return;
+    if (!cached) view.innerHTML = `<section class="panel">${loadingCards(12)}</section>`;
+    await loadTimelineSeason(key, force);
+  }
+
+  async function loadTimelineSeason(key, force = false) {
+    state.timeline.season = key;
+    state.timeline.loading = true;
+    state.timeline.error = "";
+    state.timeline.days = state.timeline.seasonCache[key] || [];
+    ensureTimelineDay();
+    renderTimelineContent();
+    const params = [];
+    if (!isCurrentSeason(key)) params.push(`season=${encodeURIComponent(key)}`);
+    if (force) params.push("refresh=1");
+    const url = `/api/kazumi/timeline${params.length ? `?${params.join("&")}` : ""}`;
+    try {
+      const payload = await api(url, { timeout: 20000 });
+      if (state.route !== "timeline" || state.timeline.season !== key) return;
       const days = payload.days || [];
-      const next = JSON.stringify(days.map((d) => [d.weekday, (d.items || []).map((i) => i.id)]));
-      const prev = JSON.stringify((state.timeline.days || []).map((d) => [d.weekday, (d.items || []).map((i) => i.id)]));
       state.timeline.days = days;
-      if (next !== prev) renderTimelineContent();
-    }).catch(() => {});
+      state.timeline.seasonCache[key] = days;
+      ensureTimelineDay();
+    } catch (err) {
+      if (state.timeline.season === key) state.timeline.error = err.message || String(err);
+    } finally {
+      if (state.timeline.season === key) {
+        state.timeline.loading = false;
+        if (state.route === "timeline") renderTimelineContent();
+      }
+    }
+  }
+
+  function refreshTimelineSilently(key) {
+    if (state.timeline.refreshing === key) return;
+    state.timeline.refreshing = key;
+    api("/api/kazumi/timeline", { timeout: 15000 }).then((payload) => {
+      const days = payload.days || [];
+      if (!days.length) return;
+      const next = JSON.stringify(days.map((day) => [day.weekday, (day.items || []).map((item) => [item.id, downloadedEpisodeCount(item), item.watchers])]));
+      const prev = JSON.stringify((state.timeline.seasonCache[key] || []).map((day) => [day.weekday, (day.items || []).map((item) => [item.id, downloadedEpisodeCount(item), item.watchers])]));
+      state.timeline.seasonCache[key] = days;
+      if (state.route === "timeline" && state.timeline.season === key && next !== prev) {
+        state.timeline.days = days;
+        ensureTimelineDay();
+        renderTimelineContent();
+      }
+    }).catch(() => {}).finally(() => {
+      if (state.timeline.refreshing === key) state.timeline.refreshing = "";
+    });
   }
 
   function renderTimelineContent() {
-    const days = state.timeline.days;
+    const key = state.timeline.season || seasonKeyOf();
+    const days = state.timeline.days || [];
+    timelineStatusSets = timelineCollectionSets();
+    const filterCount = timelineFilterCount();
+    if (state.timeline.loading && !days.length) {
+      view.innerHTML = `<section class="panel"><div class="empty"><div class="big"><span class="spin"></span></div><div>正在加载时间表…</div></div></section>`;
+      return;
+    }
     if (!days.length) {
-      view.innerHTML = emptyState("◫", "时间表暂时不可用，请稍后刷新");
+      view.innerHTML = `<section class="panel">${emptyState("◫", state.timeline.error || "时间表暂时不可用，请稍后刷新")}<div style="text-align:center"><button class="btn" data-action="refresh">重试</button></div></section>`;
       return;
     }
     const day = days.find((item) => item.weekday === state.timeline.day) || days[0];
-    preloadCovers(day.items || []);
-    const chips = days.map((item) => `
-      <button class="chip ${item.weekday === day.weekday ? "active" : ""}" data-action="timeline-day" data-day="${esc(item.weekday)}">
-        ${esc(item.label)} <span class="badge muted">${item.items.length}</span>
-      </button>`).join("");
+    state.timeline.day = day.weekday;
+    const visible = filterTimelineItems(sortTimelineItems(day.items || []));
+    state.timeline.visible = visible;
+    preloadCovers(visible);
+    const today = currentWeekdayCode();
+    const viewingCurrent = isCurrentSeason(key);
+    const tabs = days.map((item) => {
+      const count = filterTimelineItems(item.items || []).length;
+      const label = viewingCurrent && item.weekday === today ? "今天" : item.label;
+      return `<button class="week-tab ${item.weekday === day.weekday ? "is-active" : ""}" data-action="timeline-day" data-day="${esc(item.weekday)}">
+        <span>${esc(label)}</span><span class="count">${count}</span>
+      </button>`;
+    }).join("");
+    const empty = filterCount
+      ? `<div class="empty"><div class="big">▽</div><div>没有符合筛选的番剧</div><div style="margin-top:12px"><button class="btn" data-action="timeline-clear-filters">清除筛选</button></div></div>`
+      : emptyState("◌", "这一天暂无放送");
     view.innerHTML = `
       <section class="panel">
-        <div class="panel-head"><h2>${esc(day.label)}放送</h2><span class="badge">${day.items.length} 部</span><div class="spacer"></div><span class="muted small">数据来自 Bangumi · 点击卡片查看详情</span></div>
-        <div class="chips" style="margin-bottom:18px">${chips}</div>
-        ${day.items.length ? `<div class="grid card-grid" id="timeline-grid"></div>` : emptyState("◌", "今天没有放送安排")}
+        <div class="panel-head timeline-head">
+          <div class="timeline-title">
+            <h2>${esc(seasonLabel(key))}</h2>
+            <div class="muted small">${esc(seasonMonths(key))} · 每周放送</div>
+          </div>
+          <div class="spacer"></div>
+          <button class="btn" data-action="timeline-options">${esc(timelineSortLabel(state.timeline.sort))}${filterCount ? ` <span class="badge">${filterCount}</span>` : ""}</button>
+          <button class="btn" data-action="timeline-season-picker">切换季度</button>
+        </div>
+        ${state.timeline.error ? `<div class="badge warn" style="margin-bottom:12px">${esc(state.timeline.error)}</div>` : ""}
+        <div class="week-tabs">${tabs}</div>
+        ${visible.length ? `<div class="timeline-grid" id="timeline-grid"></div>` : empty}
       </section>`;
-    if (day.items.length) {
+    if (visible.length) {
       const expected = day.weekday;
-      renderGridChunked(document.getElementById("timeline-grid"), day.items, kazumiCard, () => state.route === "timeline" && (state.timeline.days.find((d) => d.weekday === state.timeline.day) || state.timeline.days[0] || {}).weekday === expected);
+      renderGridChunked(document.getElementById("timeline-grid"), visible, timelineCard, () => state.route === "timeline" && state.timeline.day === expected);
     }
+  }
+
+  function openTimelineSeasonPicker() {
+    const now = new Date();
+    const currentYear = now.getFullYear();
+    const currentQuarter = Math.floor(now.getMonth() / 3) + 1;
+    const selected = parseSeasonKey(state.timeline.season) || parseSeasonKey(seasonKeyOf());
+    const sections = [];
+    for (let offset = 0; offset < 20; offset++) {
+      const year = currentYear - offset;
+      const buttons = [];
+      for (let quarter = 1; quarter <= 4; quarter++) {
+        if (year > currentYear || (year === currentYear && quarter > currentQuarter)) continue;
+        const key = `${year}-${quarter}`;
+        const active = selected && selected.year === year && selected.quarter === quarter;
+        buttons.push(`<button class="season-opt ${active ? "is-selected" : ""}" data-action="timeline-season" data-season="${key}">
+          <span>${SEASON_NAMES[quarter - 1]}</span><span class="muted small">${SEASON_MONTHS[quarter - 1]}</span>
+        </button>`);
+      }
+      if (!buttons.length) continue;
+      sections.push(`<div class="season-year"><div class="season-year-title">${year} 年</div><div class="season-grid">${buttons.join("")}</div></div>`);
+    }
+    modalBody.innerHTML = `<h2>选择放送季</h2><p class="muted small">可以回看往季新番，时间表会按星期分组显示。</p><div class="season-picker">${sections.join("")}</div>`;
+    openDialog(modal);
+  }
+
+  function openTimelineOptions() {
+    const sorts = [[3, "热度优先"], [2, "评分优先"], [1, "默认顺序"]];
+    const filters = [
+      ["filterAbandoned", "隐藏已抛弃", "不显示标记为抛弃的番剧"],
+      ["filterWatched", "隐藏已看过", "不显示标记为看过的番剧"],
+      ["filterOnlyWatching", "只看在追", "只显示正在追的番剧"],
+    ];
+    const chips = sorts.map(([value, label]) => {
+      const active = Number(state.timeline.sort) === value;
+      return `<button class="chip ${active ? "active" : ""}" data-action="timeline-sort" data-sort="${value}" data-label="${label}">${active ? "✓ " : ""}${label}</button>`;
+    }).join("");
+    const rows = filters.map(([key, title, desc]) => {
+      const active = !!state.timeline[key];
+      return `<div class="option-row">
+        <div class="grow"><div class="option-title">${title}</div><div class="muted small">${desc}</div></div>
+        <button class="switch ${active ? "on" : ""}" type="button" role="switch" aria-pressed="${active}" data-action="timeline-filter" data-key="${key}"></button>
+      </div>`;
+    }).join("");
+    modalBody.innerHTML = `<h2>排序与筛选</h2><p class="muted small">结果会立即应用到当前时间表</p>
+      <h3 class="option-heading">排序方式</h3><div class="chips">${chips}</div>
+      <h3 class="option-heading">显示范围</h3><div class="option-list">${rows}</div>`;
+    openDialog(modal);
+  }
+
+  async function selectTimelineSeason(key) {
+    if (!parseSeasonKey(key)) return;
+    closeDialog(modal);
+    if (key === state.timeline.season && (state.timeline.days || []).length) return;
+    state.timeline.season = key;
+    state.timeline.day = "";
+    if (state.timeline.seasonCache[key] && state.timeline.seasonCache[key].length) {
+      state.timeline.days = state.timeline.seasonCache[key];
+      state.timeline.error = "";
+      ensureTimelineDay();
+      renderTimelineContent();
+      if (isCurrentSeason(key)) refreshTimelineSilently(key);
+      return;
+    }
+    await loadTimelineSeason(key, false);
   }
 
   const recommendTags = ["", "日常", "原创", "校园", "搞笑", "奇幻", "百合", "恋爱", "悬疑", "热血", "后宫", "机战", "轻改", "偶像", "治愈", "异世界"];
@@ -1936,11 +3797,16 @@
       const key = `${tag}|`;
       const existing = state.recommend.cache[key];
       if (existing && existing.subjects && existing.subjects.length >= subjects.length) continue;
-      state.recommend.cache[key] = { at: Date.now(), subjects: subjects.slice() };
+      // Tag results are one-shot (the upstream tag endpoint has no stable
+      // pagination); the default "热门番组" list keeps loading more on demand.
+      const tagExhausted = tag !== "";
+      state.recommend.cache[key] = { at: Date.now(), subjects: subjects.slice(), exhausted: tagExhausted };
       if (!state.recommend.query && tag === (state.recommend.tag || "")) {
         current = state.recommend.subjects = subjects.slice();
-        // A slow network request for this category is now unnecessary.
-        if (recommendAbort) {
+        state.recommend.exhausted = tagExhausted;
+        // A slow network request for a one-shot tag is now unnecessary. The
+        // popular list keeps its request so infinite scroll can continue.
+        if (tagExhausted && recommendAbort) {
           try { recommendAbort.abort(); } catch (_) {}
           recommendAbort = null;
         }
@@ -1956,6 +3822,8 @@
         if (count) count.textContent = `${current.length} 部`;
         const status = document.getElementById("recommend-status");
         if (status) status.textContent = "";
+        updateRecommendMore();
+        setupRecommendInfiniteScroll();
       }
     }
     // The backend warms missing categories in the background. Poll a few
@@ -1968,20 +3836,22 @@
     }
   }
 
-  async function loadRecommendations(keyword = "", fullRender = false, silent = false) {
+  async function loadRecommendations(keyword = "", fullRender = false, silent = false, append = false) {
     const tag = state.recommend.tag || "";
     state.recommend.query = keyword;
     const requestId = ++recommendRequestId;
+    const offset = append ? state.recommend.subjects.length : 0;
     const cacheKey = `${tag}|${keyword}`;
-    const cache = (state.recommend.cache && state.recommend.cache[cacheKey]) || null;
+    const cache = !append && state.recommend.cache && state.recommend.cache[cacheKey] ? state.recommend.cache[cacheKey] : null;
     const now = Date.now();
-    const url = `/api/kazumi/recommend?limit=24&tag=${encodeURIComponent(tag)}&keyword=${encodeURIComponent(keyword)}`;
+    const url = `/api/kazumi/recommend?limit=24&offset=${offset}&tag=${encodeURIComponent(tag)}&keyword=${encodeURIComponent(keyword)}`;
     const status = document.getElementById("recommend-status");
     const grid = document.getElementById("recommend-grid");
 
     // Stale-while-revalidate: show cached results instantly when switching.
     if (cache && cache.subjects) {
       state.recommend.subjects = cache.subjects.slice();
+      state.recommend.exhausted = cache.exhausted !== false;
       preloadCovers(state.recommend.subjects);
       const gridEl = document.getElementById("recommend-grid");
       const statusEl = document.getElementById("recommend-status");
@@ -1996,6 +3866,8 @@
         if (title) title.textContent = keyword ? "搜索结果" : "热门番组";
         if (count) count.textContent = `${state.recommend.subjects.length} 部`;
         if (statusEl && !silent) statusEl.innerHTML = `<span class="spin"></span> 正在更新内容…`;
+        updateRecommendMore();
+        setupRecommendInfiniteScroll();
       }
       if (now - (cache.at || 0) < 120000) {
         const s = document.getElementById("recommend-status");
@@ -2022,7 +3894,7 @@
       payload = await api(url, { signal: recommendAbort.signal, timeout: keyword ? 12000 : 10000 });
     } catch (err) {
       const message = err.message || String(err);
-      if (message === "请求已取消") return;
+      if ((err && err.cancelled) || message === "请求已取消") return;
       if (requestId === recommendRequestId) {
         if (cache && cache.subjects) {
           const statusEl = document.getElementById("recommend-status");
@@ -2044,8 +3916,10 @@
       return;
     }
     if (requestId !== recommendRequestId || state.route !== "recommend") return;
-    state.recommend.cache[cacheKey] = { at: Date.now(), subjects: (payload.subjects || []).slice() };
-    state.recommend.subjects = payload.subjects || [];
+    const items = (payload.subjects || []).slice();
+    state.recommend.exhausted = !!tag || !!keyword || items.length === 0;
+    state.recommend.cache[cacheKey] = { at: Date.now(), subjects: items, exhausted: state.recommend.exhausted };
+    state.recommend.subjects = items;
     preloadCovers(state.recommend.subjects);
     if (payload.fallback) showNotice("在线搜索暂不可用", "已显示本地时间表中匹配的番剧。可在设置或 Kazumi Files 中添加可用的 Bangumi 镜像后重试。", "warn");
     if (!fullRender && document.getElementById("recommend-grid")) {
@@ -2061,10 +3935,86 @@
       if (count) count.textContent = `${state.recommend.subjects.length} 部`;
       const title = document.querySelector("#view .panel-head h2");
       if (title) title.textContent = keyword ? "搜索结果" : "热门番组";
-      preloadCovers(state.recommend.subjects);
+      updateRecommendMore();
+      setupRecommendInfiniteScroll();
       return;
     }
     renderRecommendPage();
+  }
+
+  async function loadMoreRecommendations() {
+    if (state.recommend.loadingMore) return;
+    if (state.recommend.tag || state.recommend.query || state.recommend.exhausted) return;
+    if (!state.recommend.subjects.length) return;
+    state.recommend.loadingMore = true;
+    updateRecommendMore();
+    const before = state.recommend.subjects.length;
+    const epoch = recommendRequestId;
+    try {
+      const payload = await api(`/api/kazumi/recommend?limit=24&offset=${before}&tag=&keyword=`, { timeout: 12000 });
+      // A category change or a new search while this page was in flight means
+      // these entries no longer belong in the grid.
+      if (state.route !== "recommend" || epoch !== recommendRequestId || state.recommend.tag || state.recommend.query) return;
+      const incoming = Array.isArray(payload.subjects) ? payload.subjects : [];
+      const seen = new Set(state.recommend.subjects.map((item) => Number(item.id)));
+      const fresh = incoming.filter((item) => !seen.has(Number(item.id)));
+      if (!incoming.length || !fresh.length) {
+        state.recommend.exhausted = true;
+      } else {
+        state.recommend.subjects = state.recommend.subjects.concat(fresh);
+        state.recommend.cache["|"] = { at: Date.now(), subjects: state.recommend.subjects.slice(), exhausted: false };
+        preloadCovers(fresh);
+        const grid = document.getElementById("recommend-grid");
+        if (grid) {
+          let html = "";
+          fresh.forEach((item, index) => {
+            html += kazumiCard(item, before + index);
+          });
+          grid.insertAdjacentHTML("beforeend", html);
+        }
+        const count = document.querySelector("#view .panel-head .badge");
+        if (count) count.textContent = `${state.recommend.subjects.length} 部`;
+      }
+    } catch (err) {
+      if (state.route === "recommend") showNotice("加载更多失败", err.message || String(err), "bad");
+    } finally {
+      state.recommend.loadingMore = false;
+      updateRecommendMore();
+      setupRecommendInfiniteScroll();
+    }
+  }
+
+  function updateRecommendMore() {
+    const slot = document.getElementById("recommend-more");
+    if (!slot) return;
+    const s = state.recommend;
+    if (!s.subjects.length || s.tag || s.query) {
+      slot.innerHTML = "";
+      return;
+    }
+    if (s.exhausted) {
+      slot.innerHTML = '<span class="muted small">已经到底了</span>';
+      return;
+    }
+    slot.innerHTML = s.loadingMore
+      ? '<span class="muted small"><span class="spin"></span> 正在加载更多…</span>'
+      : '<button class="btn" data-action="recommend-more">加载更多</button>';
+  }
+
+  function setupRecommendInfiniteScroll() {
+    if (state.recommend.observer) {
+      try { state.recommend.observer.disconnect(); } catch (_) {}
+      state.recommend.observer = null;
+    }
+    const s = state.recommend;
+    if (typeof IntersectionObserver !== "function") return;
+    if (!s.subjects.length || s.tag || s.query || s.exhausted || s.loadingMore) return;
+    const sentinel = document.getElementById("recommend-more");
+    if (!sentinel) return;
+    state.recommend.observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) loadMoreRecommendations();
+    }, { rootMargin: "360px" });
+    state.recommend.observer.observe(sentinel);
   }
 
   function renderRecommendPage() {
@@ -2080,12 +4030,15 @@
         <div class="chips" style="margin-bottom:18px">${chips}</div>
         <div id="recommend-status" class="muted small" style="min-height:20px;margin-bottom:8px"></div>
         <div class="grid card-grid" id="recommend-grid"></div>
+        <div class="load-more-slot" id="recommend-more"></div>
       </section>`;
     const grid = document.getElementById("recommend-grid");
     if (grid) {
       if (!state.recommend.subjects.length) grid.outerHTML = emptyState("★", state.recommend.query ? "没有找到匹配的番剧，试试其他关键词" : "没有找到推荐番剧");
       else renderGridChunked(grid, state.recommend.subjects, kazumiCard, () => state.route === "recommend");
     }
+    updateRecommendMore();
+    setupRecommendInfiniteScroll();
     const input = document.getElementById("recommend-search");
     if (input) {
       input.addEventListener("input", () => {
@@ -2108,13 +4061,6 @@
         loadRecommendations(state.recommend.query, false);
       });
     }
-  }
-
-  function recommendCardsHtml() {
-    if (!state.recommend.subjects.length) {
-      return emptyState("★", state.recommend.query ? "没有找到匹配的番剧，试试其他关键词" : "没有找到推荐番剧");
-    }
-    return `<div class="grid card-grid">${state.recommend.subjects.map((item, index) => kazumiCard(item, index)).join("")}</div>`;
   }
 
   const collectionTypes = [
@@ -2451,7 +4397,7 @@
       <div class="collection-switch" style="margin-top:14px">
         <span class="muted small" style="margin-right:6px">Bangumi 收藏</span>
         ${collectionTypes.map(([value, label]) => `<button class="seg-btn ${Number(state.detail.collectionType) === value ? "active" : ""}" data-action="set-collection" data-type="${value}">${label}</button>`).join("")}
-        ${!state.detail.collectionType ? `<span class="muted small">需在设置中连接 Bangumi 账号</span>` : ""}
+        <span class="muted small">状态会立即保存在本地，并在连接 Bangumi 后自动同步</span>
       </div>` : "";
     const tabs = state.detail.subjectId ? `
       <div class="detail-tabs">
@@ -2707,57 +4653,63 @@
 
   async function setCollection(type) {
     if (!state.detail.subjectId) return;
-    const alreadySubscribed = !!(state.detail.autoSubscribed || (state.detail.local && state.detail.local.bangumi_name));
-    const shouldAutoSubscribe = state.route !== "subscriptions" && !alreadySubscribed;
-    const localName = state.detail.local && state.detail.local.bangumi_name;
-    await api("/api/admin/bangumi/collection", {
-      method: "POST",
-      body: { subject_id: state.detail.subjectId, type, ...(localName ? { name: localName } : {}) },
-      admin: true,
-    });
-    if (state.detail.subjectId) clearedCollections.delete(state.detail.subjectId);
+    const subjectId = Number(state.detail.subjectId);
+    const subject = state.detail.subject || {};
+    const local = state.detail.local || {};
+    const oldType = Number(state.detail.collectionType || 0);
+    const hadLocal = !!(local && local.bangumi_name);
+    const localName = (local && local.bangumi_name) || detailName();
+    const label = (collectionTypes.find((item) => item[0] === type) || [0, type])[1];
+    // Render the new state first. Remote Bangumi sync runs on the server with
+    // a short timeout and never blocks the local switch.
     state.detail.collectionType = type;
     state.detail.collectionLoaded = true;
-    let addError = "";
-    let addCancelled = false;
-    if (shouldAutoSubscribe) {
-      showLoading("正在添加到订阅…");
-      try {
-        const payload = await api("/api/admin/add", {
-          method: "POST",
-          body: { bgm_id: state.detail.subjectId },
-          admin: true,
-        });
-        const subscribedName = payload.bangumi_name || state.detail.name || detailName() || "";
-        state.detail.autoSubscribed = true;
-        state.detail.local = {
-          ...(state.detail.local || {}),
-          bangumi_name: subscribedName,
-          collection_type: type,
-        };
-      } catch (err) {
-        if (err && err.cancelled) addCancelled = true;
-        else addError = err.message || String(err);
-      } finally {
-        hideLoading();
-      }
-    }
-    const name = state.detail.local && state.detail.local.bangumi_name;
-    if (name) {
-      for (const item of state.subscriptions) {
-        if (item.bangumi_name === name) item.collection_type = type;
-      }
-      if (state.route === "subscriptions") renderSubscriptionList();
-    }
+    state.detail.local = {
+      ...(local || {}),
+      bangumi_name: localName,
+      name: (local && local.name) || localName,
+      collection_type: type,
+    };
     renderDetail();
-    if (addCancelled) return;
-    const label = (collectionTypes.find((item) => item[0] === type) || [0, type])[1];
-    if (addError) {
-      toast(`已同步为「${label}」，但自动添加订阅失败：${addError}`, "warn", 6000);
-    } else if (shouldAutoSubscribe) {
-      toast(`已同步为「${label}」并添加到订阅`, "good", 5200);
-    } else {
-      toast(`已同步为「${label}」`, "good");
+    try {
+      const payload = await api("/api/admin/bangumi/collection", {
+        method: "POST",
+        body: {
+          subject_id: subjectId,
+          type,
+          name: localName,
+          cover: detailCover(),
+          update_day: (local && local.update_day) || "",
+          display_name: subject.name_cn || (local && local.display_name) || "",
+        },
+        admin: true,
+      });
+      clearedCollections.delete(subjectId);
+      const finalName = payload.local_name || localName;
+      state.detail.local = {
+        ...(state.detail.local || {}),
+        bangumi_name: finalName,
+        name: (state.detail.local && state.detail.local.name) || finalName,
+        collection_type: type,
+      };
+      state.detail.autoSubscribed = true;
+      const subscription = state.subscriptions.find((item) =>
+        Number(item.subject_id) === subjectId || item.bangumi_name === finalName);
+      if (subscription) {
+        subscription.collection_type = type;
+        subscription.bangumi_name = subscription.bangumi_name || finalName;
+      }
+      renderDetail();
+      if (payload.add_error) {
+        toast(`已保存「${label}」，但加入追番失败：${payload.add_error}`, "warn", 6000);
+      } else {
+        toast(hadLocal ? `已标记为「${label}」` : `已标记为「${label}」并加入追番`, "good", 4200);
+      }
+    } catch (err) {
+      state.detail.collectionType = oldType;
+      if (!hadLocal) state.detail.local = local;
+      renderDetail();
+      showNotice("状态更新失败", err.message || String(err), "bad");
     }
   }
 
@@ -2802,6 +4754,18 @@
       toast("这部番还没有下载完成的视频", "warn");
       return;
     }
+    const subjectId = Number(item.subject_id) || 0;
+    if (subjectId) {
+      api(`/api/kazumi/subject/${subjectId}?local=1`, { timeout: 4000 }).then((subjectPayload) => {
+        if (!state.detail || state.detail.local !== item) return;
+        state.detail.subjectId = subjectId;
+        state.detail.subject = subjectPayload.subject || null;
+        if (state.playerContext && state.playerContext.kind === "local") {
+          state.playerContext.total = Math.floor(Number(state.detail.subject && state.detail.subject.eps) || 0);
+          refreshPlayerEpisodePanel();
+        }
+      }).catch(() => {});
+    }
     renderLocalWatch();
   }
 
@@ -2835,6 +4799,121 @@
       renderLocalWatch();
       return;
     }
+    await startWatchingOnline(name);
+  }
+
+  function updatePlayerHeart(target, type) {
+    if (!target) return;
+    const numeric = Number(type) || 0;
+    const label = playerCollectionLabel(numeric);
+    const title = numeric ? `收藏状态：${label}（点击切换）` : "设置追番 / 收藏状态";
+    target.dataset.status = String(numeric);
+    target.classList.toggle("is-active", numeric > 0);
+    target.setAttribute("aria-pressed", numeric > 0 ? "true" : "false");
+    target.title = title;
+    target.setAttribute("aria-label", title);
+  }
+
+  function openPlayerCollectionMenu() {
+    const context = state.playerContext || {};
+    const subjectId = Number(context.subjectId || (state.detail && state.detail.subjectId) || 0);
+    if (!subjectId) {
+      toast("缺少 Bangumi 条目 ID，无法设置收藏状态", "warn");
+      return;
+    }
+    const current = playerCollectionType();
+    const currentLabel = playerCollectionLabel(current);
+    showChoice(
+      "切换收藏状态",
+      currentLabel ? `当前状态：${currentLabel}。选择新的状态后将同步到 Bangumi。` : "选择想看 / 看过 / 在看 / 搁置 / 抛弃。",
+      [
+        ...collectionTypes.map(([value, label]) => ({
+          label,
+          action: `player-collection-${value}`,
+          primary: Number(value) === current,
+        })),
+        { label: "取消", action: "close-notice" },
+      ],
+    );
+  }
+
+  async function setPlayerCollection(type, target) {
+    const context = state.playerContext || {};
+    const subjectId = Number(context.subjectId || (state.detail && state.detail.subjectId) || 0);
+    if (!subjectId) {
+      toast("缺少 Bangumi 条目 ID，无法设置收藏状态", "warn");
+      return;
+    }
+    const label = playerCollectionLabel(type);
+    const oldType = playerCollectionType();
+    const local = state.detail.local || {};
+    const localName = context.name || local.bangumi_name || state.detail.name || detailName();
+    const subject = state.detail.subject || {};
+    // Update the heart immediately. The server persists the local subscription
+    // and collection status before trying Bangumi, so this never blocks.
+    state.detail.collectionType = type;
+    state.detail.collectionLoaded = true;
+    state.detail.local = {
+      ...(local || {}),
+      bangumi_name: local.bangumi_name || localName,
+      name: local.name || localName,
+      collection_type: type,
+    };
+    updatePlayerHeart(target, type);
+    try {
+      const payload = await api("/api/admin/bangumi/collection", {
+        method: "POST",
+        timeout: 15000,
+        body: {
+          subject_id: subjectId,
+          type,
+          name: localName,
+          cover: subject.cover || local.cover || "",
+          update_day: local.update_day || "",
+          display_name: subject.name_cn || local.display_name || "",
+        },
+        admin: true,
+      });
+      clearedCollections.delete(subjectId);
+      const finalName = payload.local_name || localName;
+      state.detail.local = {
+        ...(state.detail.local || {}),
+        bangumi_name: finalName,
+        name: state.detail.local.name || finalName,
+        collection_type: type,
+        subject_id: subjectId,
+      };
+      state.detail.subjectId = state.detail.subjectId || subjectId;
+      state.detail.subscribed = true;
+      for (const item of state.subscriptions) {
+        if (Number(item.subject_id) === subjectId || item.bangumi_name === finalName) {
+          item.collection_type = type;
+          item.bangumi_name = item.bangumi_name || finalName;
+        }
+      }
+      toast(payload.add_error
+        ? `已保存「${label}」，但加入追番失败：${payload.add_error}`
+        : `已标记为「${label}」并加入追番`, payload.add_error ? "warn" : "good", 4200);
+    } catch (err) {
+      state.detail.collectionType = oldType;
+      if (state.detail.local) state.detail.local.collection_type = oldType;
+      updatePlayerHeart(target, oldType);
+      toast(err.message || String(err), "bad", 5200);
+    }
+  }
+
+  async function searchLocalDownloadSources() {
+    const name = (state.playerContext && state.playerContext.name)
+      || (state.detail && (state.detail.name || (state.detail.local && state.detail.local.bangumi_name)))
+      || "";
+    if (!name) {
+      toast("缺少番剧名称，无法自动搜索下载源", "warn");
+      return;
+    }
+    toast("本地缺少未下载剧集，正在自动搜索可用下载源…", "info", 3200);
+    stopVideoPlayback();
+    modalBody.classList.remove("player-mode");
+    state.playerContext = null;
     await startWatchingOnline(name);
   }
 
@@ -3010,7 +5089,7 @@
   }
 
   function markWatchEpisodeQueued(roadIndex, episodeIndex) {
-    const row = modalBody.querySelector(`.episode-item[data-road="${roadIndex}"][data-index="${episodeIndex}"]`);
+    const row = modalBody.querySelector(`.episode-item[data-road="${roadIndex}"][data-index="${episodeIndex}"], .player-ep-cell[data-road="${roadIndex}"][data-index="${episodeIndex}"]`);
     if (!row) return;
     row.classList.add("is-queued");
     const box = row.querySelector(".watch-episode-check");
@@ -3025,6 +5104,11 @@
       button.classList.remove("primary");
       button.textContent = "已加入";
       button.title = "该集已加入下载队列";
+    }
+    const gridSub = row.querySelector(".ep-tile-sub");
+    if (gridSub) {
+      gridSub.textContent = "已加入";
+      row.classList.add("is-queued");
     }
     const label = row.querySelector(".episode-label");
     if (label && !label.querySelector(".watch-queued-badge")) {
@@ -3059,7 +5143,7 @@
             <label class="episode-label" style="display:flex;align-items:center;gap:8px;flex:1;min-width:0">
               <input type="checkbox" class="watch-episode-check" data-road="${roadIndex}" data-index="${index}" ${downloaded || queued ? "disabled" : ""} />
               <span>${esc(road.names[index] || `第${index + 1}集`)}</span>
-              ${downloaded ? '<span class="badge good">已下载</span>' : queued ? '<span class="badge muted watch-queued-badge">已加入下载</span>' : ""}
+              ${downloaded ? '<span class="badge downloaded-badge">✓ 已下载</span>' : queued ? '<span class="badge muted watch-queued-badge">已加入下载</span>' : ""}
             </label>
             <div class="episode-actions">
               <button class="btn small" data-action="watch-play" data-road="${roadIndex}" data-index="${index}">播放</button>
@@ -3096,7 +5180,7 @@
     }
     if (payload && payload.media && payload.url) {
       try {
-        openPlayer(payload.url, title, true, onlinePlayerContext(roadIndex, episodeIndex));
+        openPlayer(payload.url, title, true, onlinePlayerContext(roadIndex, episodeIndex, watchEpisodeNumber(road, episodeIndex)));
         return;
       } catch (_) {}
     }
@@ -3209,6 +5293,145 @@
       showNotice("开始下载", `${downloadName} EP${formatEpisodeNumber(episode)} 已加入下载队列（${item.rule}）。`, "good", { action: "go-files-tasks", label: "查看下载" });
     }
     return { episode, skipped: false };
+  }
+
+  function ensureDownloadPickerDialog() {
+    if (downloadPickerDialog) return downloadPickerDialog;
+    const dialog = document.createElement("dialog");
+    dialog.className = "dialog";
+    dialog.innerHTML = `
+      <div class="dialog-card" style="max-width:600px;max-height:86vh;overflow:auto">
+        <button class="modal-close" type="button" data-action="download-picker-cancel" aria-label="关闭">×</button>
+        <h2>选择下载集数</h2>
+        <p class="muted small" id="download-picker-desc"></p>
+        <div class="download-picker-tools">
+          <label><input type="checkbox" id="download-picker-all" /> 全选</label>
+          <span class="muted small" id="download-picker-count"></span>
+        </div>
+        <div class="ep-list" id="download-picker-list"></div>
+        <div class="dialog-actions">
+          <button class="btn ghost" type="button" data-action="download-picker-cancel">取消</button>
+          <button class="btn primary" type="button" data-action="download-picker-confirm">下载</button>
+        </div>
+      </div>`;
+    document.body.append(dialog);
+    downloadPickerDialog = dialog;
+    return dialog;
+  }
+
+  function updateDownloadPickerCount() {
+    const dialog = downloadPickerDialog;
+    if (!dialog) return;
+    const checks = $$(".dl-pick-check", dialog);
+    const usable = checks.filter((box) => !box.disabled);
+    const checked = usable.filter((box) => box.checked);
+    const count = dialog.querySelector("#download-picker-count");
+    if (count) count.textContent = `已选 ${checked.length} / ${usable.length} 集`;
+    const all = dialog.querySelector("#download-picker-all");
+    if (all) {
+      all.checked = usable.length > 0 && checked.length === usable.length;
+      all.indeterminate = checked.length > 0 && checked.length < usable.length;
+      all.disabled = usable.length === 0;
+    }
+  }
+
+  function renderDownloadPicker() {
+    const dialog = ensureDownloadPickerDialog();
+    const roadIndex = Number(state.downloadPicker.roadIndex) || 0;
+    const road = (state.watch.roads || [])[roadIndex] || {};
+    const urls = Array.isArray(road.urls) ? road.urls : [];
+    const names = Array.isArray(road.names) ? road.names : [];
+    const downloaded = downloadedWatchEpisodeSet();
+    const queued = watchQueuedEpisodeSet();
+    const desc = dialog.querySelector("#download-picker-desc");
+    if (desc) desc.textContent = `${road.name || `线路 ${roadIndex + 1}`} · 共 ${urls.length} 集；已下载和已在队列中的剧集不可重复选择。`;
+    const list = dialog.querySelector("#download-picker-list");
+    if (!list) return;
+    list.innerHTML = urls.length ? urls.map((url, index) => {
+      const downloadedEp = downloaded.has(watchEpisodeNumber(road, index));
+      const queuedEp = !downloadedEp && queued.has(watchEpisodeNumber(road, index));
+      const label = names[index] || `第 ${index + 1} 集`;
+      return `<label class="dl-pick-row ${downloadedEp ? "is-downloaded" : ""} ${queuedEp ? "is-queued" : ""}">
+        <input type="checkbox" class="dl-pick-check" data-index="${index}" ${downloadedEp || queuedEp ? "disabled" : ""} />
+        <span class="grow">${esc(label)}</span>
+        ${downloadedEp ? '<span class="badge downloaded-badge">✓ 已下载</span>' : queuedEp ? '<span class="badge muted">已加入下载</span>' : '<span class="badge muted">未下载</span>'}
+      </label>`;
+    }).join("") : emptyState("◌", "该线路没有剧集");
+    const all = dialog.querySelector("#download-picker-all");
+    if (all) {
+      all.onchange = () => {
+        $$(".dl-pick-check", dialog).forEach((box) => {
+          if (!box.disabled) box.checked = all.checked;
+        });
+        updateDownloadPickerCount();
+      };
+    }
+    $$(".dl-pick-check", dialog).forEach((box) => {
+      box.onchange = updateDownloadPickerCount;
+    });
+    updateDownloadPickerCount();
+  }
+
+  function openDownloadPicker(roadIndex) {
+    state.downloadPicker = { roadIndex: Number(roadIndex) || 0 };
+    renderDownloadPicker();
+    openDialog(ensureDownloadPickerDialog());
+  }
+
+  async function confirmDownloadPicker() {
+    const dialog = downloadPickerDialog;
+    if (!dialog) return;
+    const indexes = $$(".dl-pick-check", dialog)
+      .filter((box) => box.checked && !box.disabled)
+      .map((box) => Number(box.dataset.index))
+      .filter((index) => Number.isInteger(index) && index >= 0);
+    if (!indexes.length) {
+      toast("请先选择要下载的集数", "warn");
+      return;
+    }
+    const roadIndex = Number(state.downloadPicker.roadIndex) || 0;
+    closeDialog(dialog);
+    await downloadPlayerEpisodeIndexes(roadIndex, indexes);
+  }
+
+  async function downloadPlayerEpisodeIndexes(roadIndex, indexes) {
+    const road = (state.watch.roads || [])[roadIndex];
+    if (!road) throw new Error("线路不存在");
+    const downloadedEpisodes = downloadedWatchEpisodeSet();
+    const queuedEpisodes = watchQueuedEpisodeSet();
+    const available = [];
+    let skipped = 0;
+    for (const index of indexes) {
+      const episode = watchEpisodeNumber(road, index);
+      if (downloadedEpisodes.has(episode) || queuedEpisodes.has(episode)) skipped += 1;
+      else available.push(index);
+    }
+    if (!available.length) {
+      toast("所选剧集已经下载或已在下载队列中", "warn");
+      return;
+    }
+    showLoading(`正在加入 ${available.length} 个下载任务…`);
+    let ok = 0;
+    let failed = 0;
+    try {
+      for (const index of available) {
+        try {
+          const result = await queueWatchDownload(roadIndex, index, { notify: false });
+          if (result && result.skipped) skipped += 1;
+          else ok += 1;
+        } catch (_) {
+          failed += 1;
+        }
+      }
+    } finally {
+      hideLoading();
+    }
+    refreshPlayerEpisodePanel();
+    const parts = [`已加入 ${ok} 个下载任务`];
+    if (skipped) parts.push(`跳过 ${skipped} 个已下载/已在队列中的剧集`);
+    if (failed) parts.push(`${failed} 个失败`);
+    const message = parts.join("，");
+    showNotice(failed ? "批量下载部分完成" : "批量下载已加入队列", message, failed ? "warn" : "good", { action: "go-files-tasks", label: "查看下载" });
   }
 
   async function downloadWatchEpisodesBatch(roadIndex, all = false) {
@@ -3886,6 +6109,8 @@
       toast(payload.message || "已开始更新 Kazumi 缓存", "good");
       state.recommend.cache = {};
       state.recommend.categoriesLoaded = false;
+      state.recommend.exhausted = false;
+      state.timeline.seasonCache = {};
       recommendCategoriesGeneration++;
       detailMemory.clear();
       // Keep showing the old cached content while the backend warms the new cache.
@@ -3911,9 +6136,11 @@
     await api("/api/admin/kazumi/browse/cache", { method: "DELETE", admin: true });
     state.timeline.days = [];
     state.timeline.day = "";
+    state.timeline.seasonCache = {};
     state.recommend.subjects = [];
     state.recommend.cache = {};
     state.recommend.categoriesLoaded = false;
+    state.recommend.exhausted = false;
     recommendCategoriesGeneration++;
     detailMemory.clear();
     toast("Kazumi 缓存已清除", "good");

@@ -72,6 +72,8 @@ type DelugeConfig struct {
 type HTTPConfig struct {
 	AdminToken       string `toml:"admin_token" json:"admin_token"`
 	DanmakuAPIURL    string `toml:"danmaku_api_url" json:"danmaku_api_url"`
+	DanmakuAppID     string `toml:"danmaku_app_id" json:"danmaku_app_id"`
+	DanmakuAppKey    string `toml:"danmaku_app_key" json:"danmaku_app_key"`
 	ServeStaticFiles bool   `toml:"serve_static_files" json:"serve_static_files"`
 	DisableWeb       bool   `toml:"disable_web" json:"disable_web"`
 	DisableMCP       bool   `toml:"disable_mcp" json:"disable_mcp"`
@@ -262,6 +264,8 @@ func defaultConfig() Config {
 		HTTP: HTTPConfig{
 			AdminToken:       token,
 			DanmakuAPIURL:    env("UANI_HTTP_DANMAKU_API_URL", ""),
+			DanmakuAppID:     env("UANI_HTTP_DANMAKU_APP_ID", ""),
+			DanmakuAppKey:    env("UANI_HTTP_DANMAKU_APP_KEY", ""),
 			ServeStaticFiles: envBool("UANI_HTTP_SERVE_STATIC_FILES", false),
 			DisableWeb:       envBool("UANI_HTTP_DISABLE_WEB", false),
 			DisableMCP:       envBool("UANI_HTTP_DISABLE_MCP", false),

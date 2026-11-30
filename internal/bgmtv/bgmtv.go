@@ -34,6 +34,7 @@ const userAgent = "uani/1.0.1 (https://github.com/HanamiSakiP/u-ani)"
 var (
 	subjectIDPattern   = regexp.MustCompile(`(?i)(?:bgm\.tv|bangumi\.tv)/subject/(\d+)`)
 	wikiBracketPattern = regexp.MustCompile(`\[([^\[\]]+)\]`)
+	seasonPattern      = regexp.MustCompile(`^(\d{4})-([1-4])$`)
 )
 
 // Images contains the cover URLs returned by bgm.tv.
@@ -164,7 +165,7 @@ type CommentUser struct {
 	Avatar   json.RawMessage `json:"avatar"`
 }
 
-// Comment is one subject comment ("吐槽").
+// Comment is one subject or episode comment ("吐槽").
 type Comment struct {
 	User      CommentUser `json:"user"`
 	Rate      int         `json:"rate"`
@@ -173,6 +174,34 @@ type Comment struct {
 	UpdatedAt int64       `json:"updatedAt"`
 	Updated   int64       `json:"updated"`
 	CreatedAt int64       `json:"createdAt"`
+	Replies   []Comment   `json:"replies"`
+}
+
+// Episode is one Bangumi episode entry. The v0 API uses "episode" while the
+// next/p1 API uses "ep"; both are kept so either shape can be decoded.
+type Episode struct {
+	ID          int     `json:"id"`
+	Type        int     `json:"type"`
+	Name        string  `json:"name"`
+	NameCN      string  `json:"name_cn"`
+	NameCNCamel string  `json:"nameCN"`
+	Sort        float64 `json:"sort"`
+	Episode     float64 `json:"episode"`
+	Ep          float64 `json:"ep"`
+	AirDate     string  `json:"airdate"`
+	Duration    string  `json:"duration"`
+	Comment     int     `json:"comment"`
+}
+
+// Number returns the episode number regardless of which API shape supplied it.
+func (e Episode) Number() float64 {
+	if e.Episode > 0 {
+		return e.Episode
+	}
+	if e.Ep > 0 {
+		return e.Ep
+	}
+	return e.Sort
 }
 
 // CommentPage is a page of subject comments.
@@ -211,15 +240,18 @@ type Subject struct {
 
 // CalendarItem is an entry in the bgm.tv weekly calendar.
 type CalendarItem struct {
-	ID       int      `json:"id"`
-	Name     string   `json:"name"`
-	NameCN   string   `json:"name_cn"`
-	Images   Images   `json:"images"`
-	Info     string   `json:"info"`
-	Rating   Rating   `json:"rating"`
-	MetaTags []string `json:"metaTags"`
-	Platform Platform `json:"platform"`
-	Watchers int      `json:"watchers"`
+	ID         int      `json:"id"`
+	Name       string   `json:"name"`
+	NameCN     string   `json:"name_cn"`
+	Images     Images   `json:"images"`
+	Date       string   `json:"date"`
+	Eps        int      `json:"eps"`
+	Info       string   `json:"info"`
+	Rating     Rating   `json:"rating"`
+	MetaTags   []string `json:"metaTags"`
+	Platform   Platform `json:"platform"`
+	Watchers   int      `json:"watchers"`
+	AirWeekday int      `json:"air_weekday"`
 }
 
 // CalendarDay is one weekday of the bgm.tv calendar.
@@ -288,6 +320,170 @@ func FetchCalendar() ([]CalendarDay, error) {
 	return parseNextCalendar(raw)
 }
 
+// SeasonRange converts a YYYY-Q season key into the [start, end) range used
+// by the Bangumi season search. Kazumi deliberately starts one month early so
+// anime whose air date is a few days before the season are included.
+func SeasonRange(season string) (time.Time, time.Time, error) {
+	match := seasonPattern.FindStringSubmatch(strings.TrimSpace(season))
+	if len(match) != 3 {
+		return time.Time{}, time.Time{}, fmt.Errorf("invalid season %q; use YYYY-Q", season)
+	}
+	year, err := strconv.Atoi(match[1])
+	if err != nil || year < 1900 || year > 2200 {
+		return time.Time{}, time.Time{}, fmt.Errorf("invalid season year %q", match[1])
+	}
+	quarter, err := strconv.Atoi(match[2])
+	if err != nil || quarter < 1 || quarter > 4 {
+		return time.Time{}, time.Time{}, fmt.Errorf("invalid season quarter %q", match[2])
+	}
+	seasonIndex := quarter - 1
+	startMonth := seasonIndex * 3
+	startYear := year
+	if startMonth == 0 {
+		startMonth = 12
+		startYear--
+	}
+	start := time.Date(startYear, time.Month(startMonth), 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(year, time.Month((seasonIndex+1)*3), 1, 0, 0, 0, 0, time.UTC)
+	return start, end, nil
+}
+
+// FetchSeasonCalendar loads a past season's anime schedule. The current season
+// uses FetchCalendar because Bangumi's p1 calendar already groups entries by
+// weekday; older seasons are reconstructed from the v0 search endpoint.
+func FetchSeasonCalendar(season string) ([]CalendarDay, error) {
+	start, end, err := SeasonRange(season)
+	if err != nil {
+		return nil, err
+	}
+	if isPublicAPIBase() {
+		mode, _ := kazumi.NormalizeBangumiAcceleration(config.Cfg.Kazumi.BangumiAcceleration)
+		if mode == kazumi.BangumiAccelerationMirror {
+			query := url.Values{}
+			// KazumiWeb sends Dart DateTime strings here. Keep the same shape
+			// so the mirror keeps working with either client.
+			const layout = "2006-01-02 15:04:05.000"
+			query.Set("start", start.Format(layout))
+			query.Set("end", end.Format(layout))
+			var raw json.RawMessage
+			if err := getJSON("https://api.kazumi.fyi/kazumi/v1/calendar/season?"+query.Encode(), &raw); err != nil {
+				return nil, err
+			}
+			return parseNextCalendar(raw)
+		}
+	}
+
+	base := strings.TrimRight(APIBase, "/")
+	if isPublicAPIBase() {
+		base = "https://api.bgm.tv"
+	}
+	type result struct {
+		subjects []Subject
+		err      error
+	}
+	const pageCount = 4
+	const pageSize = 20
+	results := make(chan result, pageCount)
+	for page := 0; page < pageCount; page++ {
+		page := page
+		go func() {
+			body := map[string]any{
+				"keyword": "",
+				"sort":    "rank",
+				"filter": map[string]any{
+					"type":     []int{2},
+					"tag":      []string{"日本"},
+					"air_date": []string{">=" + start.Format("2006-01-02"), "<" + end.Format("2006-01-02")},
+					"rank":     []string{">0", "<=99999"},
+					"nsfw":     true,
+				},
+			}
+			target := fmt.Sprintf("%s/v0/search/subjects?limit=%d&offset=%d", base, pageSize, page*pageSize)
+			var payload struct {
+				Data []Subject `json:"data"`
+			}
+			err := postJSON(target, body, &payload)
+			results <- result{subjects: payload.Data, err: err}
+		}()
+	}
+
+	byDay := make([][]CalendarItem, 7)
+	seen := map[int]bool{}
+	var lastErr error
+	for i := 0; i < pageCount; i++ {
+		item := <-results
+		if item.err != nil {
+			lastErr = item.err
+			continue
+		}
+		for j := range item.subjects {
+			subject := &item.subjects[j]
+			normalizeSubject(subject)
+			if subject.ID <= 0 || seen[subject.ID] {
+				continue
+			}
+			weekday := weekdayFromDate(subject.Date)
+			if weekday < 1 || weekday > 7 {
+				continue
+			}
+			seen[subject.ID] = true
+			byDay[weekday-1] = append(byDay[weekday-1], CalendarItem{
+				ID:         subject.ID,
+				Name:       subject.Name,
+				NameCN:     subject.NameCN,
+				Images:     subject.Images,
+				Date:       subject.Date,
+				Eps:        subject.Eps,
+				Info:       subject.Info,
+				Rating:     subject.Rating,
+				MetaTags:   subject.MetaTags,
+				Platform:   subject.Platform,
+				Watchers:   subject.Rating.Total,
+				AirWeekday: weekday,
+			})
+		}
+	}
+	if len(seen) == 0 && lastErr != nil {
+		return nil, lastErr
+	}
+
+	weekdays := []struct {
+		en, cn, ja string
+		id         int
+	}{
+		{"Mon", "星期一", "月曜日", 1},
+		{"Tue", "星期二", "火曜日", 2},
+		{"Wed", "星期三", "水曜日", 3},
+		{"Thu", "星期四", "木曜日", 4},
+		{"Fri", "星期五", "金曜日", 5},
+		{"Sat", "星期六", "土曜日", 6},
+		{"Sun", "星期日", "日曜日", 7},
+	}
+	days := make([]CalendarDay, 0, 7)
+	for index, weekday := range weekdays {
+		day := CalendarDay{}
+		day.Weekday.En = weekday.en
+		day.Weekday.Cn = weekday.cn
+		day.Weekday.Ja = weekday.ja
+		day.Weekday.ID = weekday.id
+		day.Items = byDay[index]
+		days = append(days, day)
+	}
+	return days, nil
+}
+
+func weekdayFromDate(date string) int {
+	value := strings.TrimSpace(date)
+	if value == "" {
+		return 0
+	}
+	parsed, err := time.Parse("2006-01-02", value)
+	if err != nil {
+		return 0
+	}
+	return ((int(parsed.Weekday()) + 6) % 7) + 1
+}
+
 func subjectAPIURL(id int) string {
 	if isPublicAPIBase() {
 		return fmt.Sprintf("https://next.bgm.tv/p1/subjects/%d", id)
@@ -317,6 +513,8 @@ func parseNextCalendar(raw json.RawMessage) ([]CalendarDay, error) {
 			Name     string   `json:"name"`
 			NameCN   string   `json:"nameCN"`
 			Images   Images   `json:"images"`
+			Date     string   `json:"date"`
+			Eps      int      `json:"eps"`
 			Info     string   `json:"info"`
 			Rating   Rating   `json:"rating"`
 			MetaTags []string `json:"metaTags"`
@@ -348,16 +546,25 @@ func parseNextCalendar(raw json.RawMessage) ([]CalendarDay, error) {
 		day.Weekday.ID = weekday.id
 		key := strconv.Itoa(index + 1)
 		for _, item := range payload[key] {
+			watchers := item.Watchers
+			if watchers == 0 {
+				// The season endpoint does not return watcher counts; rating
+				// totals are a useful popularity proxy for sorting/display.
+				watchers = item.Subject.Rating.Total
+			}
 			day.Items = append(day.Items, CalendarItem{
-				ID:       item.Subject.ID,
-				Name:     item.Subject.Name,
-				NameCN:   item.Subject.NameCN,
-				Images:   item.Subject.Images,
-				Info:     item.Subject.Info,
-				Rating:   item.Subject.Rating,
-				MetaTags: item.Subject.MetaTags,
-				Platform: item.Subject.Platform,
-				Watchers: item.Watchers,
+				ID:         item.Subject.ID,
+				Name:       item.Subject.Name,
+				NameCN:     item.Subject.NameCN,
+				Images:     item.Subject.Images,
+				Date:       item.Subject.Date,
+				Eps:        item.Subject.Eps,
+				Info:       item.Subject.Info,
+				Rating:     item.Subject.Rating,
+				MetaTags:   item.Subject.MetaTags,
+				Platform:   item.Subject.Platform,
+				Watchers:   watchers,
+				AirWeekday: weekday.id,
 			})
 		}
 		days = append(days, day)
@@ -570,6 +777,12 @@ func GetCollections(username, token string, subjectType, pageLimit int) ([]Colle
 // UpdateCollection changes the collection type of one subject. This mirrors
 // Kazumi's Bangumi write path and is used by optional progress/status sync.
 func UpdateCollection(subjectID int, token string, collectionType int) error {
+	return UpdateCollectionContext(context.Background(), subjectID, token, collectionType)
+}
+
+// UpdateCollectionContext is the context-aware variant used by the Web UI so
+// a slow Bangumi mirror cannot block a local collection status change.
+func UpdateCollectionContext(ctx context.Context, subjectID int, token string, collectionType int) error {
 	if subjectID <= 0 {
 		return fmt.Errorf("invalid Bangumi subject id %d", subjectID)
 	}
@@ -580,7 +793,7 @@ func UpdateCollection(subjectID int, token string, collectionType int) error {
 		return fmt.Errorf("Bangumi Access Token should not be empty")
 	}
 	target := fmt.Sprintf("%s/v0/users/-/collections/%d", authAPIBase(), subjectID)
-	return postJSONAuth(target, token, map[string]any{"type": collectionType})
+	return postJSONAuthContext(ctx, target, token, map[string]any{"type": collectionType})
 }
 
 // DeleteCollection removes a subject from the user's Bangumi collection.
@@ -884,6 +1097,305 @@ func FetchComments(id, offset, limit int) (*CommentPage, error) {
 	return nil, lastErr
 }
 
+// FetchEpisodes returns the episode list of a subject. The v0 endpoint is
+// preferred; next/p1 and configured mirrors are tried in parallel because
+// they are not available in every network.
+func FetchEpisodes(subjectID int) ([]Episode, error) {
+	if subjectID <= 0 {
+		return nil, fmt.Errorf("invalid Bangumi subject id")
+	}
+	urls := episodeListURLs(subjectID)
+	if len(urls) == 0 {
+		return nil, fmt.Errorf("Bangumi episodes endpoint is not configured")
+	}
+	items, err := fetchFirstEpisodeList(urls, 8*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, fmt.Errorf("Bangumi episodes endpoint returned no data")
+	}
+	return items, nil
+}
+
+func fetchFirstEpisodeList(urls []string, overall time.Duration) ([]Episode, error) {
+	type result struct {
+		items []Episode
+		err   error
+	}
+	if len(urls) == 0 {
+		return nil, fmt.Errorf("no endpoint configured")
+	}
+	results := make(chan result, len(urls))
+	for _, rawURL := range urls {
+		rawURL := rawURL
+		go func() {
+			var raw json.RawMessage
+			if err := getJSONTimeout(rawURL, &raw, 6*time.Second); err != nil {
+				results <- result{err: err}
+				return
+			}
+			items, err := decodeEpisodeList(raw)
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			results <- result{items: items}
+		}()
+	}
+	timer := time.NewTimer(overall)
+	defer timer.Stop()
+	var lastErr error
+	for range urls {
+		select {
+		case item := <-results:
+			if item.err != nil {
+				lastErr = item.err
+				continue
+			}
+			// Mirrors sometimes answer with an empty list even though another
+			// mirror has the real episode data, so keep waiting for non-empty.
+			if len(item.items) > 0 {
+				return item.items, nil
+			}
+		case <-timer.C:
+			if lastErr == nil {
+				lastErr = fmt.Errorf("Bangumi episodes request timed out")
+			}
+			return nil, lastErr
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("Bangumi episodes returned no data")
+	}
+	return nil, lastErr
+}
+
+func episodeListURLs(subjectID int) []string {
+	candidates := []string{}
+	add := func(rawURL string) {
+		rawURL = strings.TrimSpace(rawURL)
+		if rawURL != "" {
+			candidates = append(candidates, rawURL)
+		}
+	}
+	base := strings.TrimRight(APIBase, "/")
+	if isPublicAPIBase() {
+		for _, mirror := range append([]string{kazumi.ActiveBangumiMirror()}, kazumi.BangumiMirrors()...) {
+			mirror = strings.TrimRight(strings.TrimSpace(mirror), "/")
+			if mirror == "" {
+				continue
+			}
+			add(fmt.Sprintf("%s/v0/episodes?subject_id=%d&type=0&limit=100&offset=0", mirror, subjectID))
+			add(fmt.Sprintf("%s/p1/episodes?subject_id=%d&limit=100&offset=0", mirror, subjectID))
+		}
+		add(fmt.Sprintf("https://api.bgm.tv/v0/episodes?subject_id=%d&type=0&limit=100&offset=0", subjectID))
+		add(fmt.Sprintf("https://next.bgm.tv/p1/episodes?subject_id=%d&limit=100&offset=0", subjectID))
+		add(fmt.Sprintf("%s/v0/episodes?subject_id=%d&type=0&limit=100&offset=0", strings.TrimRight(publicNextMirror, "/"), subjectID))
+	} else {
+		add(fmt.Sprintf("%s/v0/episodes?subject_id=%d&type=0&limit=100&offset=0", base, subjectID))
+		add(fmt.Sprintf("%s/p1/episodes?subject_id=%d&limit=100&offset=0", base, subjectID))
+		add(fmt.Sprintf("%s/episodes?subject_id=%d&limit=100&offset=0", base, subjectID))
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(candidates))
+	for _, rawURL := range candidates {
+		if seen[rawURL] {
+			continue
+		}
+		seen[rawURL] = true
+		out = append(out, rawURL)
+	}
+	return out
+}
+
+// FetchEpisodeComments returns one episode's metadata and comments.
+func FetchEpisodeComments(subjectID, episode int) (*Episode, []Comment, error) {
+	if episode <= 0 {
+		return nil, nil, fmt.Errorf("invalid episode number")
+	}
+	episodes, err := FetchEpisodes(subjectID)
+	if err != nil {
+		return nil, nil, err
+	}
+	var picked *Episode
+	for i := range episodes {
+		if int(episodes[i].Number()) == episode {
+			picked = &episodes[i]
+			break
+		}
+	}
+	if picked == nil && episode <= len(episodes) {
+		picked = &episodes[episode-1]
+	}
+	if picked == nil || picked.ID <= 0 {
+		return nil, []Comment{}, nil
+	}
+	urls := episodeCommentURLs(picked.ID)
+	items, err := fetchFirstEpisodeComments(urls, 8*time.Second)
+	if err != nil {
+		return picked, nil, err
+	}
+	return picked, items, nil
+}
+
+func fetchFirstEpisodeComments(urls []string, overall time.Duration) ([]Comment, error) {
+	type result struct {
+		items []Comment
+		err   error
+	}
+	if len(urls) == 0 {
+		return nil, fmt.Errorf("no endpoint configured")
+	}
+	results := make(chan result, len(urls))
+	for _, rawURL := range urls {
+		rawURL := rawURL
+		go func() {
+			var raw json.RawMessage
+			if err := getJSONTimeout(rawURL, &raw, 6*time.Second); err != nil {
+				results <- result{err: err}
+				return
+			}
+			items, err := decodeEpisodeComments(raw)
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			results <- result{items: items}
+		}()
+	}
+	timer := time.NewTimer(overall)
+	defer timer.Stop()
+	var lastErr error
+	var emptyList []Comment
+	for range urls {
+		select {
+		case item := <-results:
+			if item.err != nil {
+				lastErr = item.err
+				continue
+			}
+			if len(item.items) > 0 {
+				return item.items, nil
+			}
+			if emptyList == nil {
+				emptyList = []Comment{}
+			}
+		case <-timer.C:
+			if emptyList != nil {
+				return emptyList, nil
+			}
+			if lastErr == nil {
+				lastErr = fmt.Errorf("Bangumi episode comments request timed out")
+			}
+			return nil, lastErr
+		}
+	}
+	if emptyList != nil {
+		return emptyList, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("Bangumi episode comments returned no data")
+	}
+	return nil, lastErr
+}
+
+func episodeCommentURLs(episodeID int) []string {
+	candidates := []string{}
+	add := func(rawURL string) {
+		rawURL = strings.TrimSpace(rawURL)
+		if rawURL != "" {
+			candidates = append(candidates, rawURL)
+		}
+	}
+	base := strings.TrimRight(APIBase, "/")
+	if isPublicAPIBase() {
+		for _, mirror := range append([]string{kazumi.ActiveBangumiMirror()}, kazumi.BangumiMirrors()...) {
+			mirror = strings.TrimRight(strings.TrimSpace(mirror), "/")
+			if mirror == "" {
+				continue
+			}
+			add(fmt.Sprintf("%s/p1/episodes/%d/comments", mirror, episodeID))
+			add(fmt.Sprintf("%s/v0/episodes/%d/comments", mirror, episodeID))
+		}
+		add(fmt.Sprintf("https://next.bgm.tv/p1/episodes/%d/comments", episodeID))
+		add(fmt.Sprintf("https://api.bgm.tv/p1/episodes/%d/comments", episodeID))
+		add(fmt.Sprintf("https://api.bgm.tv/v0/episodes/%d/comments", episodeID))
+		add(fmt.Sprintf("%s/p1/episodes/%d/comments", strings.TrimRight(publicNextMirror, "/"), episodeID))
+	} else {
+		add(fmt.Sprintf("%s/p1/episodes/%d/comments", base, episodeID))
+		add(fmt.Sprintf("%s/v0/episodes/%d/comments", base, episodeID))
+		add(fmt.Sprintf("%s/episodes/%d/comments", base, episodeID))
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(candidates))
+	for _, rawURL := range candidates {
+		if seen[rawURL] {
+			continue
+		}
+		seen[rawURL] = true
+		out = append(out, rawURL)
+	}
+	return out
+}
+
+func decodeEpisodeList(raw json.RawMessage) ([]Episode, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, fmt.Errorf("episodes endpoint returned no data")
+	}
+	var list []Episode
+	if err := json.Unmarshal(raw, &list); err == nil {
+		return list, nil
+	}
+	var payload struct {
+		Data     []Episode `json:"data"`
+		Episodes []Episode `json:"episodes"`
+		List     []Episode `json:"list"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("decode episodes response: %w", err)
+	}
+	if payload.Data != nil {
+		return payload.Data, nil
+	}
+	if payload.Episodes != nil {
+		return payload.Episodes, nil
+	}
+	return payload.List, nil
+}
+
+func decodeEpisodeComments(raw json.RawMessage) ([]Comment, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, fmt.Errorf("episode comments endpoint returned no data")
+	}
+	var list []Comment
+	if err := json.Unmarshal(raw, &list); err == nil {
+		normalizeComments(list)
+		return list, nil
+	}
+	var payload struct {
+		Data     []Comment `json:"data"`
+		List     []Comment `json:"list"`
+		Comments []Comment `json:"comments"`
+		Result   struct {
+			Data     []Comment `json:"data"`
+			List     []Comment `json:"list"`
+			Comments []Comment `json:"comments"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("decode episode comments response: %w", err)
+	}
+	list = firstCommentList(payload.Data, payload.List, payload.Comments, payload.Result.Data, payload.Result.List, payload.Result.Comments)
+	if list == nil {
+		return nil, fmt.Errorf("episode comments endpoint returned no data")
+	}
+	normalizeComments(list)
+	return list, nil
+}
+
 // decodeCommentPage accepts the shapes returned by the official next API and
 // the various mirrors. Some endpoints wrap the list in an envelope, while
 // older APIs return a bare array.
@@ -1001,6 +1513,29 @@ func commentsAPIURL(id, offset, limit int) string {
 
 func getJSONDirect(rawURL string, out any) error {
 	return getJSONDirectTimeout(rawURL, out, 4500*time.Millisecond)
+}
+
+// getJSONTimeout fetches a Bangumi URL with the configured acceleration mode.
+// ECH is best-effort and falls back to normal TLS.
+func getJSONTimeout(rawURL string, out any, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	// Official hosts use Kazumi's ECH transport; mirrors and custom endpoints
+	// are already explicit candidates, so they are requested as-is.
+	useECH := kazumi.ShouldUseECH(rawURL)
+	headers := map[string]string{
+		"User-Agent": userAgent,
+		"Accept":     "application/json",
+	}
+	resp, err := kazumi.Get(ctx, rawURL, headers, useECH)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("bgm.tv API HTTP %d", resp.StatusCode)
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
 }
 
 func getJSONDirectTimeout(rawURL string, out any, timeout time.Duration) error {
@@ -1333,16 +1868,32 @@ func getJSONAuth(url, token string, out any) error {
 	return doJSON(http.MethodGet, url, nil, token, out)
 }
 
-func postJSONAuth(url, token string, payload any) error {
+func postJSON(url string, payload any, out any) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	return doJSON(http.MethodPost, url, data, token, nil)
+	return doJSON(http.MethodPost, url, data, "", out)
+}
+
+func postJSONAuth(url, token string, payload any) error {
+	return postJSONAuthContext(context.Background(), url, token, payload)
+}
+
+func postJSONAuthContext(parent context.Context, url, token string, payload any) error {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return doJSONContext(parent, http.MethodPost, url, data, token, nil)
 }
 
 func doJSON(method, url string, body []byte, token string, out any) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	return doJSONContext(context.Background(), method, url, body, token, out)
+}
+
+func doJSONContext(parent context.Context, method, url string, body []byte, token string, out any) error {
+	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
 	mode, _ := kazumi.NormalizeBangumiAcceleration(config.Cfg.Kazumi.BangumiAcceleration)
 	target := kazumi.ApplyBangumiURL(url, mode)

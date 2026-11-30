@@ -20,6 +20,9 @@ var (
 	timelineAt    time.Time
 	timelineCache []bgmtv.CalendarDay
 
+	timelineSeasonMu    sync.Mutex
+	timelineSeasonCache = map[string]timelineSeasonEntry{}
+
 	recommendMu    sync.Mutex
 	recommendCache = map[string]recommendEntry{}
 
@@ -32,6 +35,11 @@ type recommendEntry struct {
 	items []map[string]any
 }
 
+type timelineSeasonEntry struct {
+	at   time.Time
+	days []bgmtv.CalendarDay
+}
+
 // kazumiRecommendTags mirrors the category chips rendered by the built-in
 // web UI so the cache warmer can populate every category.
 var kazumiRecommendTags = []string{
@@ -41,6 +49,30 @@ var kazumiRecommendTags = []string{
 
 func handleKazumiTimeline(w http.ResponseWriter, r *http.Request) {
 	refresh := r.URL.Query().Get("refresh") == "1"
+	season := strings.TrimSpace(r.URL.Query().Get("season"))
+	if season != "" {
+		if _, _, err := bgmtv.SeasonRange(season); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		days, err := cachedKazumiSeasonTimeline(season, refresh)
+		if err != nil {
+			if cached, ok := loadSeasonTimelineDiskCache(season); ok {
+				days = cached
+				err = nil
+			}
+			if err != nil {
+				writeError(w, http.StatusBadGateway, err.Error())
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"days":   timelinePayload(days),
+			"season": season,
+			"cached": !refresh,
+		})
+		return
+	}
 	days, err := cachedKazumiTimeline(refresh)
 	if err != nil {
 		if cached, ok := loadTimelineDiskCache(); ok {
@@ -128,6 +160,63 @@ func cachedKazumiTimeline(refresh bool) ([]bgmtv.CalendarDay, error) {
 	return days, nil
 }
 
+func seasonTimelineCachePath(season string) string {
+	safe := strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_").Replace(season)
+	return filepath.Join(controllers.KazumiCacheDir(), "timeline_season_"+safe+".json")
+}
+
+func saveSeasonTimelineDiskCache(season string, days []bgmtv.CalendarDay) {
+	data, err := json.Marshal(days)
+	if err != nil {
+		return
+	}
+	path := seasonTimelineCachePath(season)
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	_ = os.WriteFile(path, data, 0o644)
+}
+
+func loadSeasonTimelineDiskCache(season string) ([]bgmtv.CalendarDay, bool) {
+	data, err := os.ReadFile(seasonTimelineCachePath(season))
+	if err != nil {
+		return nil, false
+	}
+	var days []bgmtv.CalendarDay
+	if err := json.Unmarshal(data, &days); err != nil || len(days) == 0 {
+		return nil, false
+	}
+	return days, true
+}
+
+// cachedKazumiSeasonTimeline loads a past season's schedule. Unlike the
+// current-season calendar it is cached separately per YYYY-Q key, because
+// browsing several seasons should not evict the one the user returns to.
+func cachedKazumiSeasonTimeline(season string, refresh bool) ([]bgmtv.CalendarDay, error) {
+	timelineSeasonMu.Lock()
+	defer timelineSeasonMu.Unlock()
+	if !refresh {
+		if entry, ok := timelineSeasonCache[season]; ok && len(entry.days) > 0 && time.Since(entry.at) < 6*time.Hour {
+			return entry.days, nil
+		}
+		if disk, ok := loadSeasonTimelineDiskCache(season); ok {
+			timelineSeasonCache[season] = timelineSeasonEntry{at: time.Now(), days: disk}
+			return disk, nil
+		}
+	}
+	days, err := bgmtv.FetchSeasonCalendar(season)
+	if err != nil {
+		if entry, ok := timelineSeasonCache[season]; ok && len(entry.days) > 0 {
+			return entry.days, nil
+		}
+		if disk, ok := loadSeasonTimelineDiskCache(season); ok {
+			return disk, nil
+		}
+		return nil, err
+	}
+	timelineSeasonCache[season] = timelineSeasonEntry{at: time.Now(), days: days}
+	saveSeasonTimelineDiskCache(season, days)
+	return days, nil
+}
+
 func recommendCachePath(key string) string {
 	safe := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "|", "_", "?", "_", "*", "_", " ", "_").Replace(key)
 	if safe == "" {
@@ -174,8 +263,9 @@ func handleKazumiRecommend(w http.ResponseWriter, r *http.Request) {
 		recommendMu.Lock()
 		if entry, ok := recommendCache[cacheKey]; ok && time.Since(entry.at) < 30*time.Minute {
 			recommendMu.Unlock()
+			items := enrichDownloadedItems(entry.items)
 			writeJSON(w, http.StatusOK, map[string]any{
-				"subjects": entry.items, "tag": tag, "keyword": keyword,
+				"subjects": items, "tag": tag, "keyword": keyword,
 				"limit": limit, "offset": offset, "cached": true,
 			})
 			return
@@ -185,6 +275,7 @@ func handleKazumiRecommend(w http.ResponseWriter, r *http.Request) {
 			recommendMu.Lock()
 			recommendCache[cacheKey] = recommendEntry{at: time.Now(), items: items}
 			recommendMu.Unlock()
+			items = enrichDownloadedItems(items)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"subjects": items, "tag": tag, "keyword": keyword,
 				"limit": limit, "offset": offset, "cached": true,
@@ -223,6 +314,7 @@ func handleKazumiRecommend(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if !refresh {
 			if items, ok := loadRecommendDiskCache(cacheKey); ok {
+				items = enrichDownloadedItems(items)
 				writeJSON(w, http.StatusOK, map[string]any{
 					"subjects": items, "tag": tag, "keyword": keyword,
 					"limit": limit, "offset": offset, "cached": true, "fallback": true,
@@ -255,6 +347,7 @@ func handleKazumiRecommend(w http.ResponseWriter, r *http.Request) {
 	recommendCache[cacheKey] = recommendEntry{at: time.Now(), items: items}
 	recommendMu.Unlock()
 	saveRecommendDiskCache(cacheKey, items)
+	items = enrichDownloadedItems(items)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"subjects": items,
 		"tag":      tag,
@@ -352,14 +445,14 @@ func handleKazumiRecommendCategories(w http.ResponseWriter, r *http.Request) {
 		entry, ok := recommendCache[key]
 		recommendMu.Unlock()
 		if ok && len(entry.items) > 0 {
-			categories[tag] = entry.items
+			categories[tag] = enrichDownloadedItems(entry.items)
 			continue
 		}
 		if items, ok := loadRecommendDiskCache(key); ok && len(items) > 0 {
-			categories[tag] = items
 			recommendMu.Lock()
 			recommendCache[key] = recommendEntry{at: time.Now(), items: items}
 			recommendMu.Unlock()
+			categories[tag] = enrichDownloadedItems(items)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"categories": categories})
@@ -369,9 +462,15 @@ func clearKazumiBrowseCache() {
 	resetKazumiBrowseCacheMemory()
 	_ = os.Remove(timelineCachePath())
 	matches, _ := filepath.Glob(filepath.Join(controllers.KazumiCacheDir(), "recommend_*.json"))
+	matches = append(matches, globSeasonTimelineCaches()...)
 	for _, match := range matches {
 		_ = os.Remove(match)
 	}
+}
+
+func globSeasonTimelineCaches() []string {
+	matches, _ := filepath.Glob(filepath.Join(controllers.KazumiCacheDir(), "timeline_season_*.json"))
+	return matches
 }
 
 // resetKazumiBrowseCacheMemory drops the in-process timeline/recommend
@@ -382,6 +481,9 @@ func resetKazumiBrowseCacheMemory() {
 	timelineCache = nil
 	timelineAt = time.Time{}
 	timelineMu.Unlock()
+	timelineSeasonMu.Lock()
+	timelineSeasonCache = map[string]timelineSeasonEntry{}
+	timelineSeasonMu.Unlock()
 	recommendMu.Lock()
 	recommendCache = map[string]recommendEntry{}
 	recommendMu.Unlock()
@@ -551,12 +653,63 @@ func subjectPayload(subject *bgmtv.Subject, detail bool) map[string]any {
 		"url":       subject.URL,
 		"type":      subject.Type,
 	}
+	names := append([]string{subject.Name, subject.NameCN}, subject.SearchNames()...)
+	applyDownloadedInfo(out, subject.ID, names...)
 	if detail {
 		out["summary"] = subject.Summary
 		out["tags"] = subject.Tags
 		out["info"] = subject.Info
 		out["info_fields"] = bgmtv.ParseSubjectInfo(subject.Info)
 		out["platform"] = subject.Platform
+	}
+	return out
+}
+
+// enrichDownloadedItems returns copies of cached card payloads with refreshed
+// downloaded counts. Copies keep the shared cache free of request-time writes.
+func enrichDownloadedItems(items []map[string]any) []map[string]any {
+	out := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		copied := make(map[string]any, len(item)+4)
+		for key, value := range item {
+			copied[key] = value
+		}
+		subjectID := 0
+		switch value := copied["id"].(type) {
+		case int:
+			subjectID = value
+		case int64:
+			subjectID = int(value)
+		case float64:
+			subjectID = int(value)
+		default:
+			subjectID, _ = strconv.Atoi(fmt.Sprint(value))
+		}
+		if subjectID <= 0 {
+			out = append(out, copied)
+			continue
+		}
+		names := []string{}
+		for _, key := range []string{"name", "name_cn"} {
+			if value, ok := copied[key].(string); ok && strings.TrimSpace(value) != "" {
+				names = append(names, value)
+			}
+		}
+		switch values := copied["aliases"].(type) {
+		case []string:
+			names = append(names, values...)
+		case []any:
+			for _, value := range values {
+				if text, ok := value.(string); ok {
+					names = append(names, text)
+				}
+			}
+		}
+		applyDownloadedInfo(copied, subjectID, names...)
+		out = append(out, copied)
 	}
 	return out
 }
@@ -570,19 +723,25 @@ func calendarItemPayload(item bgmtv.CalendarItem) map[string]any {
 			cover = local
 		}
 	}
-	return map[string]any{
-		"id":        item.ID,
-		"name":      item.Name,
-		"name_cn":   item.NameCN,
-		"cover":     cover,
-		"info":      item.Info,
-		"score":     item.Rating.Score,
-		"rank":      item.Rating.Rank,
-		"total":     item.Rating.Total,
-		"meta_tags": nonNilStrings(item.MetaTags),
-		"watchers":  item.Watchers,
-		"url":       "https://bgm.tv/subject/" + strconv.Itoa(item.ID),
+	out := map[string]any{
+		"id":          item.ID,
+		"name":        item.Name,
+		"name_cn":     item.NameCN,
+		"cover":       cover,
+		"date":        item.Date,
+		"eps":         item.Eps,
+		"info":        item.Info,
+		"score":       item.Rating.Score,
+		"rank":        item.Rating.Rank,
+		"total":       item.Rating.Total,
+		"votes":       item.Rating.Total,
+		"meta_tags":   nonNilStrings(item.MetaTags),
+		"watchers":    item.Watchers,
+		"air_weekday": item.AirWeekday,
+		"url":         "https://bgm.tv/subject/" + strconv.Itoa(item.ID),
 	}
+	applyDownloadedInfo(out, item.ID, item.Name, item.NameCN)
+	return out
 }
 
 // cardCover prefers a smaller thumbnail for list cards. Large covers make the

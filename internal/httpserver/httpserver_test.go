@@ -1133,6 +1133,89 @@ func TestBangumiCollectionSwitch(t *testing.T) {
 	}
 }
 
+func TestBangumiCollectionSwitchWithoutTokenAddsLocalSubscription(t *testing.T) {
+	setupHTTPTest(t)
+	config.Cfg.Bangumi = config.BangumiConfig{}
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+
+	resp := request(t, server, http.MethodPost, "/api/admin/bangumi/collection", map[string]any{
+		"subject_id": 555,
+		"type":       3,
+		"name":       "本地追番",
+		"cover":      "https://example.com/cover.jpg",
+		"update_day": "Mon",
+	}, testToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("set local collection status = %d", resp.StatusCode)
+	}
+	result := decodeJSON(t, resp)
+	if result["local_name"] != "本地追番" {
+		t.Fatalf("local_name = %v", result["local_name"])
+	}
+
+	resp = request(t, server, http.MethodGet, "/api/admin/bangumi/collection/555", nil, testToken)
+	collection := decodeJSON(t, resp)
+	if collection["type"] != float64(3) || collection["cached"] != true {
+		t.Fatalf("local collection response = %v", collection)
+	}
+
+	resp = request(t, server, http.MethodGet, "/api/index/index?refresh=1", nil, "")
+	index := decodeJSON(t, resp)
+	data, _ := index["data"].([]any)
+	if len(data) != 1 {
+		t.Fatalf("index data = %#v", index["data"])
+	}
+	item, _ := data[0].(map[string]any)
+	if item["bangumi_name"] != "本地追番" || item["collection_type"] != float64(3) {
+		t.Fatalf("local subscription = %#v", item)
+	}
+}
+
+func TestCalendarAndTimelineShowDownloadedEpisodes(t *testing.T) {
+	setupHTTPTest(t)
+	seedBangumi(t, "", 0)
+	for _, task := range []db.KazumiDownload{
+		{Name: "Test Anime", BangumiID: 101, Episode: 5, Title: "第5集", Rule: "local", Source: "x", Path: "Test Anime/5.mp4", Status: db.KazumiDownloadDone},
+		{Name: "Test Anime", BangumiID: 101, Episode: 6, Title: "第6集", Rule: "local", Source: "y", Path: "Test Anime/6.mp4", Status: db.KazumiDownloadDone},
+	} {
+		item := task
+		if err := db.Conn.SaveKazumiDownload(&item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Conn.SaveBangumiLink("Test Anime", 101); err != nil {
+		t.Fatal(err)
+	}
+
+	day := bgmtv.CalendarDay{
+		Items: []bgmtv.CalendarItem{{ID: 101, Name: "Test Anime", NameCN: "Test Anime"}},
+	}
+	day.Weekday.En = "Mon"
+	day.Weekday.Ja = "月"
+	days := timelinePayload([]bgmtv.CalendarDay{day})
+	items, _ := days[0]["items"].([]map[string]any)
+	if len(items) != 1 {
+		t.Fatalf("timeline items = %#v", days[0]["items"])
+	}
+	if items[0]["downloaded_count"] != 2 || items[0]["downloaded"] != true {
+		t.Fatalf("timeline downloaded info = %#v", items[0])
+	}
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+	resp := request(t, server, http.MethodGet, "/api/calendar", nil, "")
+	calendar := decodeJSON(t, resp)
+	mon, _ := calendar["mon"].([]any)
+	if len(mon) != 1 {
+		t.Fatalf("calendar mon = %#v", calendar["mon"])
+	}
+	entry, _ := mon[0].(map[string]any)
+	if entry["downloaded_count"] != float64(2) || entry["installed_count"] != float64(4) {
+		t.Fatalf("calendar downloaded info = %#v", entry)
+	}
+}
+
 func TestMCPSettingsToggle(t *testing.T) {
 	dir := setupHTTPTest(t)
 	oldConfigPath := config.ConfigFilePath
@@ -1569,5 +1652,105 @@ func TestFollowBundleExportImportEndpoints(t *testing.T) {
 	result, _ := imported["result"].(map[string]any)
 	if fmt.Sprint(result["imported"]) != "0" {
 		t.Fatalf("follow bundle import result = %#v", imported)
+	}
+}
+
+func TestKazumiSeasonTimeline(t *testing.T) {
+	setupHTTPTest(t)
+	resetKazumiBrowseCacheMemory()
+	_ = os.Remove(seasonTimelineCachePath("2026-4"))
+
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/search/subjects" {
+			http.NotFound(w, r)
+			return
+		}
+		data := []map[string]any{}
+		if r.URL.Query().Get("offset") == "0" {
+			data = append(data, map[string]any{
+				"id": 201, "name": "Season Anime", "name_cn": "往季番剧", "date": "2026-10-07",
+				"images": map[string]string{"large": "https://example.com/season.jpg"},
+				"rating": map[string]any{"score": 8.4, "rank": 20, "total": 300},
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer apiServer.Close()
+	oldBase := bgmtv.APIBase
+	bgmtv.APIBase = apiServer.URL
+	defer func() {
+		bgmtv.APIBase = oldBase
+		resetKazumiBrowseCacheMemory()
+		_ = os.Remove(seasonTimelineCachePath("2026-4"))
+	}()
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+
+	resp := request(t, server, http.MethodGet, "/api/kazumi/timeline?season=2026-4", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("season timeline status = %d", resp.StatusCode)
+	}
+	body := decodeJSON(t, resp)
+	days, _ := body["days"].([]any)
+	if len(days) != 7 {
+		t.Fatalf("season timeline days = %d", len(days))
+	}
+	if body["season"] != "2026-4" {
+		t.Fatalf("season = %v", body["season"])
+	}
+	wednesday := days[2].(map[string]any)
+	items := wednesday["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("wednesday items = %v", items)
+	}
+	item := items[0].(map[string]any)
+	if item["name_cn"] != "往季番剧" || item["votes"] != float64(300) {
+		t.Fatalf("season item = %v", item)
+	}
+
+	resp = request(t, server, http.MethodGet, "/api/kazumi/timeline?season=bad", nil, "")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid season status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestBangumiSummaryKeepsSubjectID(t *testing.T) {
+	summary := bangumiSummary(map[string]any{
+		"id":              42,
+		"subject_id":      321,
+		"collection_type": 3,
+		"bangumi_name":    "Some Anime",
+		"not_whitelisted": "drop me",
+	})
+	if summary["subject_id"] != 321 {
+		t.Fatalf("subject_id = %v, want 321", summary["subject_id"])
+	}
+	if summary["collection_type"] != 3 {
+		t.Fatalf("collection_type = %v, want 3", summary["collection_type"])
+	}
+	if _, ok := summary["not_whitelisted"]; ok {
+		t.Fatalf("summary leaked unknown key: %v", summary)
+	}
+}
+
+func TestCalendarItemPayloadSeasonFields(t *testing.T) {
+	payload := calendarItemPayload(bgmtv.CalendarItem{
+		ID:         7,
+		Name:       "Season",
+		NameCN:     "往季",
+		Date:       "2026-10-07",
+		Eps:        12,
+		AirWeekday: 3,
+		Rating:     bgmtv.Rating{Score: 8.1, Rank: 10, Total: 250},
+	})
+	if payload["date"] != "2026-10-07" || payload["air_weekday"] != 3 {
+		t.Fatalf("payload = %v", payload)
+	}
+	if payload["votes"] != uint32(250) && payload["votes"] != 250 {
+		t.Fatalf("votes = %v, want 250", payload["votes"])
+	}
+	if payload["eps"] != 12 {
+		t.Fatalf("eps = %v, want 12", payload["eps"])
 	}
 }
