@@ -17,13 +17,14 @@ func adminWebDAVRouter(w http.ResponseWriter, r *http.Request, path string) {
 			Password         *string `json:"password"`
 			Enabled          *bool   `json:"enabled"`
 			SyncCollectibles *bool   `json:"sync_collectibles"`
+			SyncHistory      *bool   `json:"sync_history"`
 			SyncDirection    *string `json:"sync_direction"`
 		}
 		if err := decodeBody(r, &body); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := controllers.ConfigureWebDAV(body.URL, body.Username, body.Password, body.Enabled, body.SyncCollectibles, body.SyncDirection); err != nil {
+		if err := controllers.ConfigureWebDAV(body.URL, body.Username, body.Password, body.Enabled, body.SyncCollectibles, body.SyncHistory, body.SyncDirection); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}

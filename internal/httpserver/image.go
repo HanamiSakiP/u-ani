@@ -5,11 +5,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/HanamiSakiP/u-ani/internal/config"
 	"github.com/HanamiSakiP/u-ani/internal/kazumi"
+	"github.com/HanamiSakiP/u-ani/internal/utils"
 )
 
 // handleImage proxies Bangumi images so the browser can use the configured
@@ -21,12 +25,21 @@ func handleImage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "only Bangumi image URLs are supported")
 		return
 	}
+	// Serve the background cover cache first. Search, timeline and detail
+	// pages warm this cache right after their API response, so a retried
+	// browser request can complete even when every remote image route is slow.
+	if file, ok := coverCacheFile(raw); ok && utils.IsImage(file) {
+		w.Header().Set("Cache-Control", "public, max-age=604800, stale-while-revalidate=86400, immutable")
+		http.ServeFile(w, r, file)
+		return
+	}
 	mode, _ := kazumi.NormalizeImageAcceleration(config.Cfg.Kazumi.ImageAcceleration)
 	targets := uniqueStrings([]string{
 		kazumi.ApplyImageURL(raw, mode),
 		kazumi.ApplyImageURL(raw, kazumi.ImageAccelerationMirror),
 		kazumi.ApplyImageURL(raw, kazumi.ImageAccelerationECH),
 		raw,
+		bangumiImageFallbackURL(raw),
 	})
 	if len(targets) == 0 {
 		writeError(w, http.StatusBadGateway, "failed to load image")
@@ -61,7 +74,7 @@ func handleImage(w http.ResponseWriter, r *http.Request) {
 		next++
 		started++
 		go func() {
-			reqCtx, reqCancel := context.WithTimeout(ctx, 8*time.Second)
+			reqCtx, reqCancel := context.WithTimeout(ctx, 20*time.Second)
 			defer reqCancel()
 			resp, err := kazumi.Get(reqCtx, target, headers, useECH)
 			if err != nil {
@@ -76,6 +89,11 @@ func handleImage(w http.ResponseWriter, r *http.Request) {
 			contentType := resp.Header.Get("Content-Type")
 			if contentType == "" {
 				contentType = "image/jpeg"
+			}
+			lowerType := strings.ToLower(contentType)
+			if !strings.HasPrefix(lowerType, "image/") && !strings.HasPrefix(lowerType, "application/octet-stream") {
+				results <- imageResult{err: fmt.Errorf("unexpected image content type %q", contentType)}
+				return
 			}
 			data, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
 			if err != nil {
@@ -98,6 +116,7 @@ func handleImage(w http.ResponseWriter, r *http.Request) {
 			received++
 			if result.err == nil {
 				cancel()
+				cacheCoverBytes(raw, result.data)
 				w.Header().Set("Content-Type", result.contentType)
 				w.Header().Set("Cache-Control", "public, max-age=604800, stale-while-revalidate=86400, immutable")
 				w.WriteHeader(http.StatusOK)
@@ -115,6 +134,69 @@ func handleImage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeError(w, http.StatusBadGateway, "failed to load image")
+}
+
+// coverCacheFile maps a Bangumi image URL to its local cache file and rejects
+// paths that would escape the cover cache directory.
+func coverCacheFile(raw string) (string, bool) {
+	_, file := utils.ConvertCoverURLToPath(raw)
+	base, err := filepath.Abs(utils.CoverCacheDir())
+	if err != nil {
+		return "", false
+	}
+	target, err := filepath.Abs(file)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", false
+	}
+	return target, true
+}
+
+// cacheCoverBytes stores a successfully proxied image in the same cover cache
+// used by /covers/ so subsequent page loads avoid another remote request.
+func cacheCoverBytes(raw string, data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	file, ok := coverCacheFile(raw)
+	if !ok {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		return
+	}
+	tmp := file + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, file); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+// bangumiImageFallbackURL maps a lain.bgm.tv thumbnail onto the public
+// api.bgmapi.com image path. The v0 proxy already serves covers from that
+// host, so it keeps search cards working when lain.bgm.tv is unreachable.
+func bangumiImageFallbackURL(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Host != "lain.bgm.tv" && parsed.Host != "lain.bangumi.lat") {
+		return ""
+	}
+	path := parsed.Path
+	if strings.HasPrefix(path, "/r/") {
+		parts := strings.SplitN(strings.TrimPrefix(path, "/r/"), "/", 2)
+		if len(parts) != 2 {
+			return ""
+		}
+		path = "/" + parts[1]
+	}
+	if path == "" || path == "/" {
+		return ""
+	}
+	return "https://api.bgmapi.com" + path
 }
 
 func uniqueStrings(values []string) []string {

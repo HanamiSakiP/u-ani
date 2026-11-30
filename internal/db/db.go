@@ -110,6 +110,29 @@ type KazumiDownload struct {
 	Cover       string `json:"cover,omitempty"`
 }
 
+// WatchHistory stores the playback progress of one episode. Rows are keyed by
+// the series, episode, source kind and streaming rule so the history page can
+// group them the same way Kazumi does (one entry per series and adapter).
+type WatchHistory struct {
+	ID           int64   `json:"id"`
+	SubjectID    int     `json:"subject_id"`
+	BangumiName  string  `json:"bangumi_name"`
+	DisplayName  string  `json:"display_name"`
+	Cover        string  `json:"cover"`
+	Episode      int     `json:"episode"`
+	EpisodeTitle string  `json:"episode_title"`
+	Kind         string  `json:"kind"`
+	Source       string  `json:"source"`
+	SourceName   string  `json:"source_name"`
+	Road         int     `json:"road"`
+	EpisodeIndex int     `json:"episode_index"`
+	SourceURL    string  `json:"source_url"`
+	MediaPath    string  `json:"media_path"`
+	Progress     float64 `json:"progress"`
+	Duration     float64 `json:"duration"`
+	UpdatedTime  int64   `json:"updated_time"`
+}
+
 type Subtitle struct {
 	ID   string
 	Name string
@@ -287,6 +310,31 @@ func (d *DB) Init() error {
 			alias TEXT NOT NULL,
 			updated_time INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (bangumi_name, alias)
+		)`,
+		`CREATE TABLE IF NOT EXISTS watch_history (
+			id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+			subject_id INTEGER NOT NULL DEFAULT 0,
+			bangumi_name TEXT NOT NULL DEFAULT '',
+			display_name TEXT NOT NULL DEFAULT '',
+			cover TEXT NOT NULL DEFAULT '',
+			episode INTEGER NOT NULL DEFAULT 0,
+			episode_title TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL DEFAULT 'online',
+			source TEXT NOT NULL DEFAULT '',
+			source_name TEXT NOT NULL DEFAULT '',
+			road INTEGER NOT NULL DEFAULT 0,
+			episode_index INTEGER NOT NULL DEFAULT -1,
+			source_url TEXT NOT NULL DEFAULT '',
+			media_path TEXT NOT NULL DEFAULT '',
+			progress REAL NOT NULL DEFAULT 0,
+			duration REAL NOT NULL DEFAULT 0,
+			updated_time INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(subject_id, bangumi_name, episode, kind, source, road)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_watch_history_updated ON watch_history(updated_time DESC)`,
+		`CREATE TABLE IF NOT EXISTS watch_history_deleted (
+			group_key TEXT NOT NULL PRIMARY KEY,
+			updated_time INTEGER NOT NULL DEFAULT 0
 		)`,
 	}
 	for _, stmt := range stmts {
@@ -1540,4 +1588,229 @@ func (d *DB) KazumiVideosForNames(names []string, subjectID int) (map[int]string
 		out[episode] = path
 	}
 	return out, rows.Err()
+}
+
+const watchHistoryColumns = "id, subject_id, bangumi_name, display_name, cover, episode, episode_title, kind, source, source_name, road, episode_index, source_url, media_path, progress, duration, updated_time"
+
+func scanWatchHistory(scanner interface{ Scan(...any) error }) (WatchHistory, error) {
+	var item WatchHistory
+	err := scanner.Scan(
+		&item.ID, &item.SubjectID, &item.BangumiName, &item.DisplayName, &item.Cover,
+		&item.Episode, &item.EpisodeTitle, &item.Kind, &item.Source, &item.SourceName,
+		&item.Road, &item.EpisodeIndex, &item.SourceURL, &item.MediaPath,
+		&item.Progress, &item.Duration, &item.UpdatedTime,
+	)
+	return item, err
+}
+
+// NormalizeWatchHistoryKind maps any stored value to online/offline.
+func NormalizeWatchHistoryKind(value string) string {
+	if strings.EqualFold(strings.TrimSpace(value), "offline") {
+		return "offline"
+	}
+	return "online"
+}
+
+// SaveWatchHistory inserts or updates one episode's playback progress. The
+// caller may supply UpdatedTime (for WebDAV merges); otherwise it is stamped
+// with the current time.
+func (d *DB) SaveWatchHistory(item *WatchHistory) error {
+	if item == nil {
+		return nil
+	}
+	item.Kind = NormalizeWatchHistoryKind(item.Kind)
+	item.BangumiName = strings.TrimSpace(item.BangumiName)
+	item.Episode = maxInt(item.Episode, 0)
+	item.Road = maxInt(item.Road, 0)
+	if item.UpdatedTime <= 0 {
+		item.UpdatedTime = time.Now().Unix()
+	}
+	_, err := d.Exec(
+		`INSERT INTO watch_history (`+watchHistoryColumns[4:]+`)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(subject_id, bangumi_name, episode, kind, source, road) DO UPDATE SET
+			display_name=excluded.display_name, cover=excluded.cover, episode_title=excluded.episode_title,
+			source_name=excluded.source_name, episode_index=excluded.episode_index, source_url=excluded.source_url,
+			media_path=excluded.media_path, progress=excluded.progress, duration=excluded.duration,
+			updated_time=excluded.updated_time`,
+		item.SubjectID, item.BangumiName, item.DisplayName, item.Cover, item.Episode, item.EpisodeTitle,
+		item.Kind, item.Source, item.SourceName, item.Road, item.EpisodeIndex, item.SourceURL,
+		item.MediaPath, item.Progress, item.Duration, item.UpdatedTime,
+	)
+	if err != nil {
+		return err
+	}
+	_, _ = d.Exec("DELETE FROM watch_history_deleted WHERE group_key = ?", WatchHistoryGroupKey(*item))
+	if item.ID == 0 {
+		_ = d.QueryRow(
+			`SELECT id FROM watch_history WHERE subject_id = ? AND bangumi_name = ? AND episode = ? AND kind = ? AND source = ? AND road = ? LIMIT 1`,
+			item.SubjectID, item.BangumiName, item.Episode, item.Kind, item.Source, item.Road,
+		).Scan(&item.ID)
+	}
+	return nil
+}
+
+// WatchHistoryGroupKey is the identity used to group episode progress into one
+// history card (series + source kind + streaming rule).
+func WatchHistoryGroupKey(item WatchHistory) string {
+	kind := NormalizeWatchHistoryKind(item.Kind)
+	source := strings.TrimSpace(item.Source)
+	if kind == "offline" || source == "" {
+		source = "local"
+	}
+	return fmt.Sprintf("%s\x1f%d\x1f%s\x1f%s", kind, item.SubjectID, strings.TrimSpace(item.BangumiName), source)
+}
+
+// ReplaceWatchHistory replaces the whole history table in one transaction.
+// It is used by WebDAV merges so remote deletions and tombstones also apply.
+func (d *DB) ReplaceWatchHistory(items []WatchHistory) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec("DELETE FROM watch_history"); err != nil {
+		return err
+	}
+	for i := range items {
+		item := items[i]
+		item.Kind = NormalizeWatchHistoryKind(item.Kind)
+		if _, err := tx.Exec(
+			`INSERT INTO watch_history (`+watchHistoryColumns[4:]+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			item.SubjectID, strings.TrimSpace(item.BangumiName), item.DisplayName, item.Cover, item.Episode, item.EpisodeTitle,
+			item.Kind, item.Source, item.SourceName, item.Road, item.EpisodeIndex, item.SourceURL,
+			item.MediaPath, item.Progress, item.Duration, item.UpdatedTime,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ListWatchHistoryTombstones returns group keys removed locally (or by another
+// device) together with their deletion timestamps. The special key "*" marks
+// a clear-all operation.
+func (d *DB) ListWatchHistoryTombstones() (map[string]int64, error) {
+	rows, err := d.Query("SELECT group_key, updated_time FROM watch_history_deleted")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var key string
+		var ts int64
+		if err := rows.Scan(&key, &ts); err != nil {
+			return nil, err
+		}
+		out[key] = ts
+	}
+	return out, rows.Err()
+}
+
+// SaveWatchHistoryTombstone records a deletion so a later WebDAV merge does
+// not resurrect the removed progress.
+func (d *DB) SaveWatchHistoryTombstone(key string, ts int64) error {
+	if strings.TrimSpace(key) == "" {
+		return nil
+	}
+	_, err := d.Exec(
+		`INSERT INTO watch_history_deleted (group_key, updated_time) VALUES (?, ?)
+		 ON CONFLICT(group_key) DO UPDATE SET updated_time = MAX(updated_time, excluded.updated_time)`,
+		key, ts,
+	)
+	return err
+}
+
+// ReplaceWatchHistoryTombstones replaces every stored tombstone.
+func (d *DB) ReplaceWatchHistoryTombstones(items map[string]int64) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec("DELETE FROM watch_history_deleted"); err != nil {
+		return err
+	}
+	for key, ts := range items {
+		if strings.TrimSpace(key) == "" || ts <= 0 {
+			continue
+		}
+		if _, err := tx.Exec("INSERT INTO watch_history_deleted (group_key, updated_time) VALUES (?, ?)", key, ts); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ListWatchHistory returns every stored progress row, newest first.
+func (d *DB) ListWatchHistory() ([]WatchHistory, error) {
+	rows, err := d.Query("SELECT " + watchHistoryColumns + " FROM watch_history ORDER BY updated_time DESC, id DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []WatchHistory{}
+	for rows.Next() {
+		item, err := scanWatchHistory(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// FindWatchHistory returns the newest matching episode progress. When source is
+// empty any rule is accepted, which lets playback resume after switching rules.
+func (d *DB) FindWatchHistory(subjectID int, name string, episode int, kind, source string) (*WatchHistory, error) {
+	kind = NormalizeWatchHistoryKind(kind)
+	query := "SELECT " + watchHistoryColumns + " FROM watch_history WHERE subject_id = ? AND bangumi_name = ? AND episode = ? AND kind = ?"
+	args := []any{subjectID, strings.TrimSpace(name), episode, kind}
+	if strings.TrimSpace(source) != "" {
+		query += " AND source = ?"
+		args = append(args, source)
+	}
+	query += " ORDER BY updated_time DESC, id DESC LIMIT 1"
+	item, err := scanWatchHistory(d.QueryRow(query, args...))
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &item, nil
+}
+
+// DeleteWatchHistoryGroup removes all progress rows belonging to one series,
+// source kind and streaming rule.
+func (d *DB) DeleteWatchHistoryGroup(subjectID int, name, kind, source string) error {
+	_, err := d.Exec(
+		`DELETE FROM watch_history WHERE subject_id = ? AND bangumi_name = ? AND kind = ? AND source = ?`,
+		subjectID, strings.TrimSpace(name), NormalizeWatchHistoryKind(kind), strings.TrimSpace(source),
+	)
+	return err
+}
+
+// DeleteWatchHistoryGroupByName removes a series history that has no subject
+// id (for example manually added local videos).
+func (d *DB) DeleteWatchHistoryGroupByName(name, kind, source string) error {
+	_, err := d.Exec(
+		`DELETE FROM watch_history WHERE bangumi_name = ? AND kind = ? AND source = ?`,
+		strings.TrimSpace(name), NormalizeWatchHistoryKind(kind), strings.TrimSpace(source),
+	)
+	return err
+}
+
+// ClearWatchHistory removes every playback history row.
+func (d *DB) ClearWatchHistory() error {
+	_, err := d.Exec("DELETE FROM watch_history")
+	return err
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }

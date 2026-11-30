@@ -9,6 +9,22 @@ import (
 	"time"
 )
 
+func TestPlatformUnmarshalAcceptsStringAndObject(t *testing.T) {
+	var subject Subject
+	if err := json.Unmarshal([]byte(`{"platform":"TV"}`), &subject); err != nil {
+		t.Fatal(err)
+	}
+	if subject.Platform.Type != "TV" || subject.Platform.TypeCN != "TV" {
+		t.Fatalf("string platform = %#v", subject.Platform)
+	}
+	if err := json.Unmarshal([]byte(`{"platform":{"type":"web","typeCN":"网页","alias":"WEB"}}`), &subject); err != nil {
+		t.Fatal(err)
+	}
+	if subject.Platform.Type != "web" || subject.Platform.TypeCN != "网页" || subject.Platform.Alias != "WEB" {
+		t.Fatalf("object platform = %#v", subject.Platform)
+	}
+}
+
 func TestParseSubjectID(t *testing.T) {
 	cases := map[string]int{
 		"253":                             253,
@@ -615,5 +631,81 @@ func TestFetchSeasonCalendar(t *testing.T) {
 	}
 	if days[0].Items[0].Watchers != 120 {
 		t.Fatalf("watchers = %d, want 120", days[0].Items[0].Watchers)
+	}
+}
+
+func TestSearchSubjectsFilteredBuildsRequest(t *testing.T) {
+	var gotQuery string
+	var gotBody struct {
+		Keyword string `json:"keyword"`
+		Sort    string `json:"sort"`
+		Filter  struct {
+			Type       []int    `json:"type"`
+			Tag        []string `json:"tag"`
+			Rank       []string `json:"rank"`
+			AirDate    []string `json:"air_date"`
+			Rating     []string `json:"rating"`
+			AirWeekday []int    `json:"air_weekday"`
+			NSFW       bool     `json:"nsfw"`
+		} `json:"filter"`
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/search/subjects" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		gotQuery = r.URL.RawQuery
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Fatal(err)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{{
+				"id": 101, "name": "Test", "name_cn": "测试", "date": "2024-01-06",
+				"images": map[string]string{"large": "https://lain.bgm.tv/x.jpg"},
+			}},
+		})
+	}))
+	defer server.Close()
+	oldBase := APIBase
+	APIBase = server.URL
+	defer func() { APIBase = oldBase }()
+
+	rankMin, rankMax := 1, 500
+	scoreMin, scoreMax := 7.0, 9.5
+	subjects, err := SearchSubjectsFiltered(SubjectSearchOptions{
+		Keyword: "测试", Offset: 20, Limit: 20, Sort: "score",
+		Tags: []string{"日本", "TV", "日本"}, AirDateStart: "2024-01-01", AirDateEnd: "2024-04-01",
+		RankMin: &rankMin, RankMax: &rankMax, ScoreMin: &scoreMin, ScoreMax: &scoreMax,
+		Weekdays: []int{6, 1, 6},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subjects) != 1 || subjects[0].NameCN != "测试" {
+		t.Fatalf("subjects = %#v", subjects)
+	}
+	if !strings.Contains(gotQuery, "limit=20") || !strings.Contains(gotQuery, "offset=20") {
+		t.Fatalf("query = %q", gotQuery)
+	}
+	if gotBody.Keyword != "测试" || gotBody.Sort != "score" {
+		t.Fatalf("body = %#v", gotBody)
+	}
+	if len(gotBody.Filter.Type) != 1 || gotBody.Filter.Type[0] != 2 {
+		t.Fatalf("type = %#v", gotBody.Filter.Type)
+	}
+	if strings.Join(gotBody.Filter.Tag, ",") != "日本,TV" {
+		t.Fatalf("tags = %#v", gotBody.Filter.Tag)
+	}
+	if strings.Join(gotBody.Filter.Rank, ",") != ">=1,<=500" {
+		t.Fatalf("rank = %#v", gotBody.Filter.Rank)
+	}
+	if strings.Join(gotBody.Filter.AirDate, ",") != ">=2024-01-01,<2024-04-01" {
+		t.Fatalf("air_date = %#v", gotBody.Filter.AirDate)
+	}
+	if strings.Join(gotBody.Filter.Rating, ",") != ">=7.0,<=9.5" {
+		t.Fatalf("rating = %#v", gotBody.Filter.Rating)
+	}
+	if len(gotBody.Filter.AirWeekday) != 2 || gotBody.Filter.AirWeekday[0] != 1 || gotBody.Filter.AirWeekday[1] != 6 {
+		t.Fatalf("air_weekday = %#v", gotBody.Filter.AirWeekday)
 	}
 }

@@ -126,6 +126,32 @@ type Platform struct {
 	Alias  string `json:"alias"`
 }
 
+// UnmarshalJSON accepts both the p1 object shape and the plain string
+// returned by the v0 search API (for example "TV"), so search results can
+// share the Subject type with the details endpoint.
+func (platform *Platform) UnmarshalJSON(data []byte) error {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || string(data) == "null" {
+		return nil
+	}
+	if data[0] == '"' {
+		var value string
+		if err := json.Unmarshal(data, &value); err != nil {
+			return err
+		}
+		platform.Type = value
+		platform.TypeCN = value
+		return nil
+	}
+	type plain Platform
+	var value plain
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	*platform = Platform(value)
+	return nil
+}
+
 // Person is a staff member or voice actor.
 type Person struct {
 	ID       int      `json:"id"`
@@ -2108,6 +2134,237 @@ func searchSubjectsV0(base, keyword string, limit int) ([]Subject, error) {
 		normalizeSubject(&payload.Data[i])
 	}
 	return payload.Data, nil
+}
+
+// SubjectSearchOptions describes an advanced Bangumi subject search. The
+// field names mirror KazumiWeb's /api/bangumi/search query parameters.
+type SubjectSearchOptions struct {
+	Keyword      string
+	Offset       int
+	Limit        int
+	Sort         string
+	Tags         []string
+	AirDateStart string
+	AirDateEnd   string
+	RankMin      *int
+	RankMax      *int
+	ScoreMin     *float64
+	ScoreMax     *float64
+	Weekdays     []int
+}
+
+func normalizeSearchSort(sort string) string {
+	switch sort {
+	case "heat", "rank", "score", "match":
+		return sort
+	default:
+		return "heat"
+	}
+}
+
+// buildSubjectSearchBody converts the options into the shape accepted by
+// /v0/search/subjects. Empty keyword is allowed as long as a filter is set.
+func buildSubjectSearchBody(opts SubjectSearchOptions) map[string]any {
+	tags := make([]string, 0, len(opts.Tags))
+	seen := map[string]bool{}
+	for _, tag := range opts.Tags {
+		tag = strings.TrimSpace(tag)
+		if tag == "" || seen[tag] {
+			continue
+		}
+		seen[tag] = true
+		tags = append(tags, tag)
+	}
+	sortMode := normalizeSearchSort(opts.Sort)
+	filter := map[string]any{
+		"type": []int{2},
+		"tag":  tags,
+		"nsfw": false,
+	}
+	switch {
+	case opts.RankMin != nil || opts.RankMax != nil:
+		values := []string{}
+		if opts.RankMin != nil {
+			values = append(values, fmt.Sprintf(">=%d", *opts.RankMin))
+		}
+		if opts.RankMax != nil {
+			values = append(values, fmt.Sprintf("<=%d", *opts.RankMax))
+		}
+		filter["rank"] = values
+	case sortMode == "rank":
+		filter["rank"] = []string{">0", "<=99999"}
+	default:
+		filter["rank"] = []string{">=0", "<=99999"}
+	}
+	if opts.AirDateStart != "" && opts.AirDateEnd != "" {
+		filter["air_date"] = []string{">=" + opts.AirDateStart, "<" + opts.AirDateEnd}
+	}
+	if opts.ScoreMin != nil || opts.ScoreMax != nil {
+		values := []string{}
+		if opts.ScoreMin != nil {
+			values = append(values, ">="+strconv.FormatFloat(*opts.ScoreMin, 'f', 1, 64))
+		}
+		if opts.ScoreMax != nil {
+			values = append(values, "<="+strconv.FormatFloat(*opts.ScoreMax, 'f', 1, 64))
+		}
+		filter["rating"] = values
+	}
+	if len(opts.Weekdays) > 0 {
+		days := make([]int, 0, len(opts.Weekdays))
+		daySeen := map[int]bool{}
+		for _, day := range opts.Weekdays {
+			if day < 1 || day > 7 || daySeen[day] {
+				continue
+			}
+			daySeen[day] = true
+			days = append(days, day)
+		}
+		sort.Ints(days)
+		if len(days) > 0 {
+			filter["air_weekday"] = days
+		}
+	}
+	return map[string]any{
+		"keyword": strings.TrimSpace(opts.Keyword),
+		"sort":    sortMode,
+		"filter":  filter,
+	}
+}
+
+func searchSubjectsFilteredAt(base string, opts SubjectSearchOptions) ([]Subject, error) {
+	limit := opts.Limit
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	offset := opts.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	target := fmt.Sprintf("%s/v0/search/subjects?limit=%d&offset=%d", strings.TrimRight(base, "/"), limit, offset)
+	var payload struct {
+		Data []Subject `json:"data"`
+	}
+	if err := postJSONDirect(target, buildSubjectSearchBody(opts), &payload); err != nil {
+		return nil, err
+	}
+	for i := range payload.Data {
+		normalizeSubject(&payload.Data[i])
+	}
+	return payload.Data, nil
+}
+
+// SearchSubjectsFiltered queries Bangumi's v0 subject search with the same
+// filters as KazumiWeb (tags, air date, rank, score and weekday). Mirrors are
+// raced when the public API is in use so one unavailable endpoint does not
+// block the search page.
+func SearchSubjectsFiltered(opts SubjectSearchOptions) ([]Subject, error) {
+	keyword := strings.TrimSpace(opts.Keyword)
+	hasFilter := len(opts.Tags) > 0 || opts.AirDateStart != "" || opts.AirDateEnd != "" ||
+		opts.RankMin != nil || opts.RankMax != nil || opts.ScoreMin != nil || opts.ScoreMax != nil ||
+		len(opts.Weekdays) > 0
+	if keyword == "" && !hasFilter {
+		return []Subject{}, nil
+	}
+	opts.Keyword = keyword
+	bases := []string{}
+	if isPublicAPIBase() {
+		for _, mirror := range kazumi.BangumiSearchMirrors() {
+			mirror = strings.TrimRight(mirror, "/")
+			if mirror != "" {
+				bases = append(bases, mirror)
+			}
+		}
+	} else {
+		if base := strings.TrimRight(APIBase, "/"); base != "" {
+			bases = append(bases, base)
+		}
+	}
+	if len(bases) == 0 {
+		return nil, fmt.Errorf("Bangumi search endpoint is not configured")
+	}
+
+	type result struct {
+		subjects []Subject
+		err      error
+	}
+	results := make(chan result, len(bases))
+	for _, base := range bases {
+		base := base
+		go func() {
+			subjects, err := searchSubjectsFilteredAt(base, opts)
+			results <- result{subjects: subjects, err: err}
+		}()
+	}
+	timer := time.NewTimer(8 * time.Second)
+	defer timer.Stop()
+	var emptyGrace *time.Timer
+	var emptyGraceC <-chan time.Time
+	defer func() {
+		if emptyGrace != nil {
+			emptyGrace.Stop()
+		}
+	}()
+	var lastErr error
+	sawSuccess := false
+	for range bases {
+		select {
+		case item := <-results:
+			if item.err == nil {
+				sawSuccess = true
+				if len(item.subjects) > 0 {
+					return item.subjects, nil
+				}
+				// A mirror that does not implement the advanced filters can
+				// answer with an empty list. Give the remaining mirrors a short
+				// grace period before accepting "no results".
+				if emptyGrace == nil {
+					emptyGrace = time.NewTimer(600 * time.Millisecond)
+					emptyGraceC = emptyGrace.C
+				}
+				continue
+			}
+			lastErr = item.err
+		case <-emptyGraceC:
+			return []Subject{}, nil
+		case <-timer.C:
+			if sawSuccess {
+				return []Subject{}, nil
+			}
+			if subjects, err := searchSubjectsBasicFallback(keyword, opts); err == nil {
+				return subjects, nil
+			}
+			if lastErr == nil {
+				lastErr = fmt.Errorf("Bangumi search timed out")
+			}
+			return nil, lastErr
+		}
+	}
+	if sawSuccess {
+		return []Subject{}, nil
+	}
+	if subjects, err := searchSubjectsBasicFallback(keyword, opts); err == nil {
+		return subjects, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("Bangumi search returned no results")
+	}
+	return nil, lastErr
+}
+
+// searchSubjectsBasicFallback keeps the search page usable when none of the
+// configured mirrors implement /v0/search/subjects. It only applies to a
+// keyword-only first page because the legacy endpoints cannot express the
+// advanced filters or pagination.
+func searchSubjectsBasicFallback(keyword string, opts SubjectSearchOptions) ([]Subject, error) {
+	if keyword == "" || opts.Offset != 0 {
+		return nil, fmt.Errorf("no basic search fallback")
+	}
+	if len(opts.Tags) > 0 || opts.AirDateStart != "" || opts.AirDateEnd != "" ||
+		opts.RankMin != nil || opts.RankMax != nil || opts.ScoreMin != nil || opts.ScoreMax != nil ||
+		len(opts.Weekdays) > 0 {
+		return nil, fmt.Errorf("no basic search fallback")
+	}
+	return SearchSubjects(keyword, opts.Limit)
 }
 
 func postJSONDirect(rawURL string, payload any, out any) error {

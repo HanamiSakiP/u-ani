@@ -1,349 +1,357 @@
 # uani
 
-`uani` 是 Go CLI 
+English | [简体中文](README.zh-CN.md)
 
-- 仓库：https://github.com/HanamiSakiP/u-ani
-- 当前版本：`1.0.1`
+`uani` is a Go CLI rewrite based on [`github.com/BGmi/BGmi`](https://github.com/BGmi/BGmi). It preserves the original commands, configuration format, database schema, and data-source behavior while renaming the tool to `uani`.
 
-## 构建
+- Repository: https://github.com/HanamiSakiP/u-ani
+- Current version: `1.0.1`
 
-需要 Go 1.26+：
+## Build
+
+Requires Go 1.26+:
 
 ```bash
 go build -o uani ./cmd/uani
 ```
 
-也可以直接运行：
+You can also run it directly:
 
 ```bash
 go run ./cmd/uani --help
 ```
 
-### 通过 go install 安装
+### Install with go install
 
 ```bash
 go install github.com/HanamiSakiP/u-ani/cmd/uani@latest
 uani --version
 ```
 
-在当前源码目录中也可以本地安装：
+You can also install from the current source directory:
 
 ```bash
 go install ./cmd/uani
 ```
 
-如果 `~/go/bin` 不在 `PATH` 中，需要先加入：
+If `~/go/bin` is not in `PATH`, add it first:
 
 ```bash
 export PATH="$HOME/go/bin:$PATH"
 ```
 
-> 首次安装需要 Go 1.26+。使用 `@latest` 前请确认仓库已经推送了带 `go.mod` 的版本标签或分支。
+> The first install requires Go 1.26+. Before using `@latest`, make sure the repository has pushed a version tag or branch that includes `go.mod`.
 
-### 自升级
+### Self-upgrade
 
-`uani upgrade` 会通过 Go 工具链安装最新版本并迁移本地数据库：
+`uani upgrade` installs the latest version through the Go toolchain and migrates the local database:
 
 ```bash
-uani upgrade              # 检查最新版本，执行 go install ...@latest，再迁移数据库
-uani upgrade --check      # 只检查最新版本，不安装
-uani upgrade --force      # 已是最新版本时也重新安装
-uani upgrade --version v1.2.3   # 安装指定版本
-uani upgrade --local      # 使用本地源码构建并安装
-uani upgrade --local --no-sync   # 不联网同步源码，直接使用现有 ${UANI_PATH}/source
-uani upgrade --local --source-dir ./   # 使用指定源码目录（例如当前源码仓库）
-uani upgrade --no-install # 跳过安装，只迁移数据库
+uani upgrade              # check for the latest version, run go install ...@latest, then migrate the database
+uani upgrade --check      # only check for the latest version, do not install
+uani upgrade --force      # reinstall even when already up to date
+uani upgrade --version v1.2.3   # install a specific version
+uani upgrade --local      # build and install from the local source
+uani upgrade --local --no-sync   # do not sync source over the network; use the existing ${UANI_PATH}/source
+uani upgrade --local --source-dir ./   # use a specific source directory (for example, the current source repository)
+uani upgrade --no-install # skip installation and only migrate the database
 ```
 
-远程升级成功后会同步一份源码到 `${UANI_PATH}/source`（默认 `~/.uani/source`），后续可以用 `--local` 从这份源码离线构建。源码目录中会写入 `.uani-source-version` 记录版本。执行 `uani install` 时也会尝试同步源码，可用 `--no-source` 跳过。Web 升级时也可以选择「远程 go install」或「本地源码」。
+After a successful remote upgrade, a copy of the source is synced to `${UANI_PATH}/source` (`~/.uani/source` by default), so later you can build offline with `--local`. A `.uani-source-version` file records the version in the source directory. `uani install` also tries to sync the source; pass `--no-source` to skip it. Web upgrades can also choose between "remote go install" and "local source".
 
-检查更新会优先读取 GitHub 仓库的最新 Release / Tag，因此新版本推送后会立即生效；GitHub 不可达时自动回退到 Go 模块代理。同步源码优先使用 Go 模块缓存，失败时直接下载 GitHub 对应版本的源码归档（tar.gz），不依赖模块代理是否已经收录该版本。GitHub API 触发限流时可设置 `UANI_GITHUB_TOKEN`（或 `GITHUB_TOKEN` / `GH_TOKEN`）提升额度。
+Update checks read the latest GitHub Release / Tag first, so new versions take effect immediately after they are pushed; when GitHub is unreachable, the Go module proxy is used as a fallback. Source syncing uses the Go module cache first; if that fails, it downloads the source archive (tar.gz) for the corresponding GitHub version directly, without depending on whether the module proxy has indexed that version. If the GitHub API is rate-limited, set `UANI_GITHUB_TOKEN` (or `GITHUB_TOKEN` / `GH_TOKEN`) to raise the limit.
 
-也可以在 Web UI 的「设置 → 运行信息与升级」中操作：检查更新、指定版本、选择「远程 go install」或「本地源码」、同步源码。升级使用：
+You can also use **Settings → Runtime & Upgrade** in the Web UI to check for updates, specify a version, choose "remote go install" or "local source", and sync the source. Upgrades use:
 
 ```bash
 go install github.com/HanamiSakiP/u-ani/cmd/uani@latest
 ```
 
-因此需要本机安装 Go，且 `GOBIN`（默认 `$GOPATH/bin`）中的 `uani` 是当前运行的二进制。升级完成后需要重启 `uani http` 才会加载新版本。
+Go must therefore be installed on the machine, and the `uani` in `GOBIN` (`$GOPATH/bin` by default) must be the binary that is currently running. After the upgrade, restart `uani http` to load the new version.
 
-可选依赖：使用「用 Kazumi 下载番剧」功能时建议安装 `yt-dlp`（推荐）或 `ffmpeg`，程序会自动检测。Python 不是运行依赖，仅在需要兼容旧版 BGmi Python 脚本时才会使用。
+Optional dependencies: when using "download anime with Kazumi", installing `yt-dlp` (recommended) or `ffmpeg` is recommended; the program detects them automatically. Python is not a runtime dependency and is only used for compatibility with legacy BGmi Python scripts.
 
-## 快速开始
+## Quick start
 
-首次启动任一命令时，`uani` 会自动创建数据目录和默认配置文件，无需先执行 `install`。
+On the first run of any command, `uani` creates the data directory and a default configuration file automatically; there is no need to run `install` first.
 
 ```bash
-# 选择一个数据源（bangumi_moe / mikan_project / dmhy）
+# Choose a data source (bangumi_moe / mikan_project / dmhy)
 ./uani source mikan_project
 
-# 更新番剧日历
+# Update the anime calendar
 ./uani cal --update
 
-# 搜索并订阅
-./uani search "葬送的芙莉莲"
-./uani add "葬送的芙莉莲" --episode 0
+# Search and subscribe
+./uani search "Frieren"
+./uani add "Frieren" --episode 0
 
-# 同步 Bangumi 追番（需先 uani sync login <token>）
+# Sync Bangumi subscriptions (run uani sync login <token> first)
 ./uani sync
 
-# 下载新一集
+# Download new episodes
 ./uani update
 
-# 查看订阅 / 下载记录
+# View subscriptions / download history
 ./uani list
-./uani seen mark "葬送的芙莉莲" 1
+./uani seen mark "Frieren" 1
 ```
 
-如需要初始化数据库、crontab 和配置，可执行：
+To initialize the database, crontab, and configuration, run:
 
 ```bash
 ./uani install --no-web
 ```
 
-内置 Web 前端随二进制一起发布，不再需要下载外部前端资源。
+The built-in Web frontend ships with the binary; no external frontend assets need to be downloaded.
 
-默认数据目录为 `~/.uani`，可通过环境变量 `UANI_PATH` 指定：
+The default data directory is `~/.uani`; you can override it with the `UANI_PATH` environment variable:
 
 ```bash
 UANI_PATH=/path/to/uani ./uani install --no-web
 ```
 
-配置文件位于 `${UANI_PATH}/config.toml`，SQLite 数据库位于 `${UANI_PATH}/bangumi.db`。
-启动时会自动创建：
+The configuration file is located at `${UANI_PATH}/config.toml`, and the SQLite database is located at `${UANI_PATH}/bangumi.db`.
+The following are created automatically on startup:
 
-- `${UANI_PATH}` 及上述各目录
-- `save_path`、`cache_path`、`tmp_path`、`log_path`、`script_path`、`tools_path`、`front_static_path`
-- `db_path` 所在目录
-- 默认 `config.toml`（仅当文件不存在时）
+- `${UANI_PATH}` and the directories listed above
+- `save_path`, `cache_path`, `tmp_path`, `log_path`, `script_path`, `tools_path`, `front_static_path`
+- The directory containing `db_path`
+- The default `config.toml` (only when the file does not exist)
 
-## 命令
+## Commands
 
 ```text
-uani install                 初始化目录、数据库、crontab 和配置
-uani upgrade                 通过 go install 升级 uani 并迁移数据库
-uani source <source>         切换数据源
-uani config print            输出配置文件
-uani config get <keys...>    读取配置项
-uani config set <keys...>    修改配置项（--value）
-uani search <keyword>        搜索种子
-uani add <names...>          订阅番剧（支持 --bgm <bgm.tv 条目>）
-uani cover                   下载所有番剧封面到本地
-uani kazumi catalog          浏览 Kazumi 规则仓库
-uani kazumi install <names>  安装指定 Kazumi 规则
-uani kazumi list             查看已安装规则
-uani kazumi update [names]   更新规则（默认全部）
-uani kazumi remove <names>   删除规则
-uani kazumi repository [url] 查看/设置规则仓库
-uani kazumi acceleration     查看/设置番剧条目、规则仓库、图片加速
-uani kazumi mirror [url]     查看/添加/切换/测试 Bangumi API 镜像
-uani kazumi search <rule> <keyword>        用 Kazumi 规则搜索番剧
-uani kazumi chapters <rule> <source>       查看剧集线路
-uani kazumi download <rule> <name> <ep> <source>  下载剧集（也支持 --rule/--name/-e/--source）
-uani kazumi downloads        查看 Kazumi 下载任务
-uani sync                    同步 Bangumi 追番到本地订阅
-uani sync login <token>      验证并保存 Bangumi Access Token
-uani sync logout             清除已保存的 Bangumi 账号
-uani sync status             查看追番同步状态
-uani sync types [types...]   查看/设置要同步的收藏分类
-uani delete <names...>       取消订阅（同时清除 Bangumi 收藏状态）
-uani list                    查看订阅列表
-uani filter <name>           设置字幕组 / 包含 / 排除 / 正则过滤
-uani cal                     查看每周番剧日历
-uani fetch <name>            查看某部番剧当前可下载剧集
-uani update [names...]       获取并下载新剧集
-uani history                 查看订阅历史
-uani gen nginx.conf          生成 nginx 配置
-uani debug info              查看运行时信息
-uani http|web|serve          启动 HTTP API、Web 前端和 MCP 服务（可用 --no-web / --no-mcp / --api-only）
-uani stop|kill-web           停止正在运行的 Web 服务（默认 8888 端口）
-uani postprocess             处理已完成的下载并移动到格式化路径
-uani seen mark <name> <ep>   标记剧集为已下载
-uani seen forget <name> <ep> 取消已下载记录（下次 update 重新下载）
-uani completion <shell>      生成 shell 补全脚本
+uani install                 Initialize directories, database, crontab, and configuration
+uani upgrade                 Upgrade uani via go install and migrate the database
+uani source <source>         Switch the data source
+uani config print            Print the configuration file
+uani config get <keys...>    Read configuration values
+uani config set <keys...>    Change configuration values (--value)
+uani search <keyword>        Search torrents
+uani add <names...>          Subscribe to anime (supports --bgm <bgm.tv subject>)
+uani cover                   Download all anime covers locally
+uani kazumi catalog          Browse the Kazumi rule repository
+uani kazumi install <names>  Install the specified Kazumi rules
+uani kazumi list             List installed rules
+uani kazumi update [names]   Update rules (all by default)
+uani kazumi remove <names>   Remove rules
+uani kazumi repository [url] Show/set the rule repository
+uani kazumi acceleration     Show/set anime subject, rule repository, and image acceleration
+uani kazumi mirror [url]     Show/add/switch/test Bangumi API mirrors
+uani kazumi search <rule> <keyword>        Search anime with a Kazumi rule
+uani kazumi chapters <rule> <source>       Show episode routes
+uani kazumi download <rule> <name> <ep> <source>  Download an episode (also supports --rule/--name/-e/--source)
+uani kazumi downloads        List Kazumi download tasks
+uani sync                    Sync Bangumi subscriptions to local subscriptions
+uani sync login <token>      Validate and save a Bangumi Access Token
+uani sync logout             Clear the saved Bangumi account
+uani sync status             Show subscription sync status
+uani sync types [types...]   Show/set the collection categories to sync
+uani delete <names...>       Unsubscribe (also clears the Bangumi collection status)
+uani list                    Show the subscription list
+uani filter <name>           Set fansub group / include / exclude / regex filters
+uani cal                     Show the weekly anime calendar
+uani fetch <name>            Show currently downloadable episodes for an anime
+uani update [names...]       Fetch and download new episodes
+uani history                 Show subscription history
+uani gen nginx.conf          Generate an nginx configuration
+uani debug info              Show runtime information
+uani http|web|serve          Start the HTTP API, Web frontend, and MCP server (supports --no-web / --no-mcp / --api-only)
+uani stop|kill-web           Stop the running Web service (port 8888 by default)
+uani postprocess             Process completed downloads and move them to the formatted path
+uani seen mark <name> <ep>   Mark an episode as downloaded
+uani seen forget <name> <ep> Forget a downloaded record (re-download on the next update)
+uani completion <shell>      Generate a shell completion script
 ```
 
-`search` 支持 `--regex-filter`、`--dupe`、`--min-episode`、`--max-episode`、`--tag`、`--subtitle`、`--download`、`--download-as`。
-`add` 支持 `--episode`、`--latest`、`--season`、`--save-path`、`--episode-offset`、`--display-name`，以及 `--bgm <id|URL>`。
+`search` supports `--regex-filter`, `--dupe`, `--min-episode`, `--max-episode`, `--tag`, `--subtitle`, `--download`, and `--download-as`.
+`add` supports `--episode`, `--latest`, `--season`, `--save-path`, `--episode-offset`, `--display-name`, and `--bgm <id|URL>`.
 
-### bgm.tv 订阅
+### Subscribing with bgm.tv
 
-可以用 bgm.tv 条目 ID 或链接添加订阅：
+You can add a subscription using a bgm.tv subject ID or URL:
 
 ```bash
 uani add --bgm 253
 uani add --bgm https://bgm.tv/subject/253
 ```
 
-- 如果 bgm.tv 条目能匹配当前数据源中的番剧，会按普通订阅处理，并补齐缺失封面。
-- 如果数据源中没有对应条目，会创建“手动订阅”：使用 bgm.tv 的中文名/原名/别名、封面和星期信息，`update` 时在当前数据源中按标题和别名搜索种子。
-- 手动订阅同样支持 `--episode`、`--latest`、`--season`、`--episode-offset`、`--display-name` 以及字幕组/包含/排除/正则过滤。
-- 手动订阅依赖种子站标题匹配；如果数据源没有收录该番剧，或标题差异过大，可能无法下载。可通过 `uani filter` 调整过滤条件。
-- HTTP 管理 API 的 `add` 也接受 `bgm_id` 或 `bgm_url`；MCP 的 `add` tool 接受 `bgm_id`/`bgm_url`。
+- If the bgm.tv subject matches an anime in the current data source, it is handled as a normal subscription and any missing cover is filled in.
+- If the data source has no matching entry, a "manual subscription" is created using the bgm.tv Chinese name / original name / aliases, cover, and weekday information. During `update`, torrents are searched in the current data source by title and aliases.
+- Manual subscriptions also support `--episode`, `--latest`, `--season`, `--episode-offset`, `--display-name`, and fansub group / include / exclude / regex filters.
+- Manual subscriptions depend on torrent-site title matching. If the data source does not include the anime or the titles differ too much, downloads may fail. You can adjust the filters with `uani filter`.
+- The HTTP management API `add` also accepts `bgm_id` or `bgm_url`; the MCP `add` tool accepts `bgm_id` / `bgm_url`.
 
-### Bangumi 追番同步（同步订阅）
+### Bangumi subscription sync (sync subscriptions)
 
-uani 支持像 Kazumi 的「追番」功能一样，把 Bangumi 账号里的收藏同步成本地订阅：
+uani can sync the collections in your Bangumi account into local subscriptions, similar to Kazumi's "follow" feature:
 
 ```bash
-# 在 https://next.bgm.tv/demo/access-token 创建个人令牌
+# Create a personal token at https://next.bgm.tv/demo/access-token
 uani sync login <access_token>
 uani sync status
 
-# 把全部收藏同步为订阅
+# Sync all collections as subscriptions
 uani sync
 
-# 先看会新增哪些订阅
+# Preview which subscriptions would be added
 uani sync --dry-run
 
-# 同步「在看」和「想看」
+# Sync "watching" and "wish"
 uani sync types watching,wish
 uani sync
 ```
 
-- 默认同步全部收藏分类（`wish` 想看、`watched` 看过、`watching` 在看、`on_hold` 搁置、`dropped` 抛弃），可用 `uani sync types` 或 `uani sync --types` 选择需要的分类或 `all`。
-- 同步时会读取 Bangumi 收藏的 `ep_status`，把已经看过的集数标记为已下载，从下一集开始下载；也可以使用 `--episode N` 或 `--latest` 覆盖。
-- 已经在 uani 中订阅的番剧不会重复添加；数据源中能匹配到的番剧按普通订阅处理，匹配不到时创建手动订阅（使用标题和别名搜索种子）。
-- 设置 `bangumi.sync_enabled = true` 后，每次执行 `uani update` 会先自动同步追番列表：
+- By default, all collection categories are synced (`wish`, `watched`, `watching`, `on_hold`, `dropped`). Use `uani sync types` or `uani sync --types` to select the categories you need, or `all`.
+- Sync reads the `ep_status` of each Bangumi collection, marks already watched episodes as downloaded, and starts downloading from the next episode. `--episode N` or `--latest` can override this.
+- Anime already subscribed in uani is not added again. Entries that match the data source are handled as normal subscriptions; otherwise a manual subscription is created (searching torrents by title and aliases).
+- After setting `bangumi.sync_enabled = true`, every `uani update` first syncs the subscription list automatically:
 
 ```bash
 uani config set bangumi sync_enabled --value true
 ```
 
-- Token 保存在 `${UANI_PATH}/config.toml` 的 `[bangumi]` 段中，请妥善保管；`uani sync logout` 会清除账号并关闭自动同步。
+- The token is stored in the `[bangumi]` section of `${UANI_PATH}/config.toml`; keep it safe. `uani sync logout` clears the account and disables automatic sync.
 
-### Kazumi 规则仓库与访问加速
+### Kazumi rule repository and access acceleration
 
-uani 内置 Kazumi 规则仓库管理。默认使用官方仓库
-`https://raw.githubusercontent.com/Predidit/KazumiRules/main/`，支持浏览目录并只安装指定规则：
+uani includes Kazumi rule repository management. It uses the official repository
+`https://raw.githubusercontent.com/Predidit/KazumiRules/main/` by default and supports browsing the directory and installing only selected rules:
 
 ```bash
-uani kazumi catalog AGE              # 搜索规则
-uani kazumi install AGE mutefun      # 安装指定规则
-uani kazumi install --all            # 安装仓库中的全部规则
-uani kazumi list                     # 查看已安装规则
-uani kazumi update                   # 更新全部已安装规则
-uani kazumi remove AGE               # 删除规则
+uani kazumi catalog AGE              # Search rules
+uani kazumi install AGE mutefun      # Install specific rules
+uani kazumi install --all            # Install all rules in the repository
+uani kazumi list                     # List installed rules
+uani kazumi update                   # Update all installed rules
+uani kazumi remove AGE               # Remove a rule
 ```
 
-规则保存在 `${UANI_PATH}/kazumi/rules/*.json`，原始 JSON 内容与仓库保持一致。也可以使用自定义 raw 仓库：
+Rules are stored in `${UANI_PATH}/kazumi/rules/*.json`, and the raw JSON content matches the repository. A custom raw repository is also supported:
 
 ```bash
 uani kazumi repository https://raw.githubusercontent.com/<user>/<repo>/main/
 uani kazumi repository --default
 ```
 
-访问加速选项与 Kazumi 官网一致：
+Access acceleration options match the official Kazumi app:
 
 ```bash
-uani kazumi acceleration                              # 查看全部
-uani kazumi acceleration bangumi mirror                # 番剧条目：direct / ech / mirror
-uani kazumi acceleration rules ghProxy                 # 规则仓库：ghProxy / ghfast / gitcode / direct
-uani kazumi acceleration image ech                     # 图片：direct / ech / mirror
+uani kazumi acceleration                              # Show all
+uani kazumi acceleration bangumi mirror                # Anime subjects: direct / ech / mirror
+uani kazumi acceleration rules ghProxy                 # Rule repository: ghProxy / ghfast / gitcode / direct
+uani kazumi acceleration image ech                     # Images: direct / ech / mirror
 ```
 
-- **番剧条目加速**：`direct` 访问官方 `next.bgm.tv` 接口，`mirror` 使用当前选中的 Bangumi 镜像，`ech` 使用 ECH 优先的 TLS 连接（不支持时会自动回退）。
-- **规则仓库加速**：`ghProxy`（默认，`gh-proxy.org`）、`ghfast`（`ghfast.top`）、`gitcode`（`raw.gitcode.com` 镜像）或 `direct`；镜像只作用于官方 KazumiRules 仓库。
-- **图片加速**：`mirror` 将 bgm.tv 图片交给 `https://wsrv.nl/`，`ech` 优先使用 ECH，`direct` 使用原图地址。封面下载和内置 Web UI 的 Kazumi 时间表 / 推荐 / 详情图片都会通过 `/api/image` 代理应用该设置，失败时自动回退到镜像。
-- 自定义代理仍使用全局 `proxy` 配置。
+- **Anime subject acceleration**: `direct` uses the official `next.bgm.tv` API, `mirror` uses the currently selected Bangumi mirror, and `ech` prefers TLS connections with ECH (automatically falls back when unsupported).
+- **Rule repository acceleration**: `ghProxy` (default, `gh-proxy.org`), `ghfast` (`ghfast.top`), `gitcode` (the `raw.gitcode.com` mirror), or `direct`; mirrors only apply to the official KazumiRules repository.
+- **Image acceleration**: `mirror` sends bgm.tv images through `https://wsrv.nl/`, `ech` prefers ECH, and `direct` uses the original URL. Cover downloads and timeline / recommendation / detail images in the built-in Web UI go through the `/api/image` proxy, which applies this setting and falls back to the mirror on failure.
+- Custom proxies still use the global `proxy` configuration.
 
-Bangumi 镜像支持添加多个并随时切换当前使用的地址：
+Bangumi mirrors can be added in multiple entries and switched at any time:
 
 ```bash
-uani kazumi mirror                          # 查看镜像列表，* 表示当前使用
-uani kazumi mirror https://api.kazumi.fyi   # 添加并切换
+uani kazumi mirror                          # List mirrors; * marks the current one
+uani kazumi mirror https://api.kazumi.fyi   # Add and switch
 uani kazumi mirror --add https://api.bgmapi.com
 uani kazumi mirror --remove https://example.com
-uani kazumi mirror --test                   # 测试当前镜像
+uani kazumi mirror --test                   # Test the current mirror
 uani kazumi mirror --test https://api.bgmapi.com
 ```
 
-- 搜索会优先使用当前镜像，并并发尝试其他已配置镜像和内置 `https://api.bgmapi.com` 兜底。
-- 默认使用 `https://next.bangumi.lat` 作为 p1 接口（时间表、详情、吐槽）的镜像源；`v0` 角色 / 关联和搜索会自动回退到 `https://api.kazumi.fyi` 等兼容镜像。吐槽额外保留公共兜底，所有来源都不可用时会返回可重试的「暂不可用」状态，而不是让页面直接报错。
-- 设置页和 Kazumi Files → 网络设置中同样可以添加、删除、测试和切换镜像；全部删除后恢复内置默认镜像。
+- Searches prefer the current mirror and concurrently try other configured mirrors and the built-in `https://api.bgmapi.com` fallback.
+- `https://next.bangumi.lat` is used by default as the mirror for p1 endpoints (timeline, details, comments); `v0` characters / relations and search automatically fall back to compatible mirrors such as `https://api.kazumi.fyi`. Comments additionally keep a public fallback. When all sources are unavailable, a retryable "temporarily unavailable" state is returned instead of making the page fail outright.
+- The settings page and "Settings → Kazumi Files → Network Settings" also let you add, remove, test, and switch mirrors; removing all of them restores the built-in defaults.
 
-HTTP 管理 API 提供 `/api/admin/kazumi/catalog`、`/api/admin/kazumi/rules`、`/api/admin/kazumi/rules/update`、`/api/admin/kazumi/settings`；MCP 新增 `kazumi_catalog`、`kazumi_list`、`kazumi_install`、`kazumi_update`、`kazumi_remove`、`kazumi_get_network`、`kazumi_set_network`。
+The HTTP management API provides `/api/admin/kazumi/catalog`, `/api/admin/kazumi/rules`, `/api/admin/kazumi/rules/update`, and `/api/admin/kazumi/settings`; MCP adds `kazumi_catalog`, `kazumi_list`, `kazumi_install`, `kazumi_update`, `kazumi_remove`, `kazumi_get_network`, and `kazumi_set_network`.
 
-Bangumi 追番同步提供 `/api/admin/bangumi/token`（POST/DELETE）、`/api/admin/bangumi/sync`（GET/POST/PATCH）以及 MCP tools `bangumi_sync_status`、`bangumi_sync`、`bangumi_set_token`、`bangumi_configure_sync`、`bangumi_logout`。
+Bangumi subscription sync provides `/api/admin/bangumi/token` (POST/DELETE), `/api/admin/bangumi/sync` (GET/POST/PATCH), and the MCP tools `bangumi_sync_status`, `bangumi_sync`, `bangumi_set_token`, `bangumi_configure_sync`, and `bangumi_logout`.
 
-### 用 Kazumi 下载番剧
+### Downloading anime with Kazumi
 
-`uani http` 的内置前端包含 **Kazumi** 页面，可以直接使用已安装的 Kazumi 规则搜索番剧、选择线路和剧集并下载：
+The built-in frontend served by `uani http` includes a **Kazumi** page that can search anime, choose routes and episodes, and download them directly with installed Kazumi rules:
 
-1. 在「Kazumi」页面安装规则（支持 XPath 与 API 规则）；
-2. 在任意番剧详情中点击 **开始观看**。如果该番剧在 Kazumi Files 或本地目录中已有下载完成的剧集，会直接列出这些本地集数并播放；需要在线搜索时再点击 **在线搜索更多来源**。没有本地剧集时才会自动用所有已安装规则搜索番剧并列出播放来源；
-3. 选择来源后加载剧集线路，每集都可以选择 **直接播放** 或 **下载**；
-   未匹配到结果时可以点击 Bangumi 别名重新搜索；
-4. 在「Kazumi Files」页面查看进度、播放或删除文件。
+1. Install rules on the "Kazumi" page (XPath and API rules are supported);
+2. Click **Start watching** on any anime detail page. If Kazumi files or the local directory already contain completed episodes, playback starts immediately: episode 1 is used by default, and when episode 1 is missing the lowest cached episode is played (for example, episode 05 is played when it is the only cached episode). If there is watch history, the last watched episode is resumed with its saved position. Click **Back** in the player to return to the local episode list and choose another episode, or click **Search online for more sources** when an online search is needed. When there are no local episodes, all installed rules are searched automatically and playback sources are listed;
+3. After choosing a source, episode routes are loaded; each episode can be **played directly** or **downloaded**;
+   If no matching result is found, you can click a Bangumi alias to search again;
+4. View progress, play, or delete files in "Settings → Kazumi Files".
 
-下载器按以下顺序自动选择，并在失败时自动尝试下一种：
+Downloaders are selected automatically in the following order, with automatic fallback to the next one on failure:
 
-- `yt-dlp`（推荐，可解析大多数播放页）；
-- `ffmpeg`（已解析到 m3u8/mp4 直链时可用）；
-- 内置 HLS 下载器（m3u8 主/媒体播放列表、AES-128 加密分片、fMP4）；
-- 内置 HTTP 下载（mp4 直链）。
+- `yt-dlp` (recommended; can parse most playback pages);
+- `ffmpeg` (usable when a direct m3u8/mp4 URL has been resolved);
+- The built-in HLS downloader (m3u8 master/media playlists, AES-128 encrypted segments, fMP4);
+- The built-in HTTP downloader (direct mp4 URLs).
 
-同时支持常见 MacCMS `player_aaaa` 播放器配置、加密直链和 player.js 播放页解析；对 LMM 等使用 `vxdev` 播放器的站点，会复现其 `vxdev.php` 签名请求并直接取得真实 mp4/m3u8 地址，行为与 Kazumi 官网播放链路一致。对于 7sefun 这类 `player.js` 内嵌广告播放器的站点，会优先跟随解码后的真实播放页，避免把广告 mp4 当成正片。像 `atom.php?url=<编码后的 m3u8>` 这类播放器包装页会自动解出真实媒体地址，不再把 HTML 包装页交给下载器导致一直停在 0%。下载时会先写入临时文件，成功后才替换正式文件；网络失败会自动重试，同一集已有文件在重新下载失败时会保留原文件。任务列表会实时显示已下载大小、速度与百分比；`yt-dlp` 长时间没有产生任何数据时会自动切换到备用下载方式。下载失败的任务可以在「Kazumi Files」中点击 **重试** 或 **删除**；已完成的任务点击重试会先弹出确认，确认后才重新下载。下载成功后会自动清理同一集遗留的失败缓存/临时文件，并在安装了 `ffmpeg` 时把 TS/MKV 等浏览器不易播放的容器转封装为 MP4。
+It also supports common MacCMS `player_aaaa` player configurations, encrypted direct URLs, and player.js playback-page parsing. For sites that use the `vxdev` player, such as LMM, it reproduces the signed `vxdev.php` request and obtains the real mp4/m3u8 URL directly, matching the official Kazumi playback flow. For sites with `player.js` embedded ad players, such as 7sefun, it prefers the decoded real playback page so an ad mp4 is not treated as the main content. Player wrapper pages such as `atom.php?url=<encoded m3u8>` automatically resolve the real media URL instead of handing the HTML wrapper to the downloader and stalling at 0%. Downloads are written to a temporary file first and replace the final file only after success; network failures retry automatically, and when re-downloading an episode fails, the existing file is preserved. The task list shows downloaded size, speed, and percentage in real time; when `yt-dlp` produces no data for a long time, the program automatically switches to a backup download method. Failed tasks can be retried or deleted in "Settings → Kazumi Files"; retrying a completed task asks for confirmation before downloading again. After a successful download, leftover failed cache/temporary files for the same episode are cleaned up automatically, and when `ffmpeg` is installed, containers that browsers handle poorly, such as TS/MKV, are remuxed to MP4.
 
-`giriGiriLove` 使用 API 规则，不包含验证码配置；此前搜索失败是因为 API 搜索返回的 `vod_id` 被错误拼接成 URL，现已修复，并增加了网络重试。对于确实启用了 WebView 验证码的规则，程序会明确提示需要验证码/登录 Cookie。
+`giriGiriLove` uses an API rule and does not include a captcha configuration; its earlier search failure was caused by the `vod_id` returned by the API search being incorrectly concatenated into a URL, which has been fixed, and network retries have been added. For rules that genuinely use WebView captchas, the program explicitly reports that a captcha/login cookie is required.
 
-文件保存在 `save_path/kazumi/<番剧名>/`，通过 `/kazumi-files/` 提供播放。若站点需要验证码，请先在浏览器中完成验证；部分站点仍可能需要登录 Cookie。
+Files are saved under `save_path/kazumi/<anime name>/` and served for playback through `/kazumi-files/`. If a site requires a captcha, complete the verification in a browser first; some sites may still require login cookies.
 
-命令行下载也支持更适合复制长链接的写法：
+Command-line downloads also support a syntax that is easier for pasting long URLs:
 
 ```bash
-uani kazumi download --rule AGE --name "葬送的芙莉莲" -e 1 --source "https://..."
+uani kazumi download --rule AGE --name "Frieren" -e 1 --source "https://..."
 ```
 
-相关 API：
+Related APIs:
 
-- `POST /api/admin/kazumi/search`：`{rule, keyword}`
-- `POST /api/admin/kazumi/chapters`：`{rule, source}`
-- `POST /api/admin/kazumi/download`：`{rule, name, episode, title, source}`
-- `GET /api/admin/kazumi/downloads`、`DELETE /api/admin/kazumi/downloads/<id>`（取消）
-- `POST /api/admin/kazumi/downloads/<id>/retry`（重试）
-- `DELETE /api/admin/kazumi/downloads/<id>?delete=1`（删除任务及文件）
-- `GET /api/admin/kazumi/files`、`DELETE /api/admin/kazumi/files?path=...`
-- `GET/PUT /api/admin/kazumi/rules/<name>/file`：读取或保存规则 JSON
-- `GET /api/image?url=...`：Bangumi 图片代理，自动应用「图片加速」设置（镜像 / ECH / 直连）
+- `POST /api/admin/kazumi/search`: `{rule, keyword}`
+- `POST /api/admin/kazumi/chapters`: `{rule, source}`
+- `POST /api/admin/kazumi/download`: `{rule, name, episode, title, source}`
+- `GET /api/admin/kazumi/downloads`, `DELETE /api/admin/kazumi/downloads/<id>` (cancel)
+- `POST /api/admin/kazumi/downloads/<id>/retry` (retry)
+- `DELETE /api/admin/kazumi/downloads/<id>?delete=1` (delete the task and its file)
+- `GET /api/admin/kazumi/files`, `DELETE /api/admin/kazumi/files?path=...`
+- `GET/PUT /api/admin/kazumi/rules/<name>/file`: read or save the rule JSON
+- `GET /api/image?url=...`: Bangumi image proxy that automatically applies the "image acceleration" setting (mirror / ECH / direct)
 
-### 内置 Web 前端
+### Built-in Web frontend
 
-前端已重写为内置的轻量单页应用，启动 HTTP 服务后直接访问 `/` 即可，无需安装或构建。界面已适配手机端：侧边栏抽屉、顶部操作区自动换行、卡片两列布局，详情弹窗和设置表单在窄屏下自动收敛为单列，并处理了刘海屏安全区域。主要功能：
+The frontend has been rewritten as a lightweight single-page application built into the binary. Start the HTTP service and open `/`; no installation or build step is required. The interface is mobile-friendly: a drawer sidebar, automatically wrapping top action area, a two-column card layout, and detail dialogs and settings forms that collapse to a single column on narrow screens, with safe-area handling for notched displays. Main features:
 
-- **追番**：参考 KazumiWeb 的收藏页：顶部分类标签（全部 / 在看 / 想看 / 看过 / 搁置 / 抛弃 / 已缓存）与数量统计、即时搜索（支持别名和多关键词）、排序（最近更新 / 番剧名称 / 集数进度 / 已缓存集数）、卡片 / 列表布局切换，并可在列表或卡片上直接修改 Bangumi 追番状态；列表显示更新日、记录集数和已缓存集数，点击 **开始观看** 直接播放本地剧集，不再先搜索在线来源；**已缓存** 只显示 Kazumi Files 中确实有已完成视频的番剧；支持更新检查、添加 / 删除订阅、**更新追番完整信息**（概述 / 角色 / 关联 / 制作人员 / 吐槽文字缓存，图片仅缓存封面、角色和关联）、**追番信息本地导入 / 导出**（可选择仅 JSON，或导出含已缓存封面和番剧文字信息的 ZIP；导入时自动识别 JSON / ZIP）、**下载库导入 / 导出**（导出为 ZIP 压缩包，内含真实视频文件、已缓存封面和番剧信息；导入时会补全缺失的已下载追番条目）、**缓存本地导出 / 导入**（番剧详情与吐槽文字，以及 Kazumi 时间表 / 推荐缓存；不修改追番、订阅和已下载文件）；
-- **放送日历**：按星期展示当季番剧；
-- **Kazumi 时间表**：Bangumi 当季番剧放送时间表，可按星期切换，点击卡片查看详情；切换星期直接使用本地缓存；支持时间表 / 推荐缓存的单独 **导出 / 导入**（ZIP 压缩包，含已缓存封面和番剧文字信息）；
-- **Kazumi 推荐**：与原版一致的「热门番组 + 日常 / 原创 / 校园 / 搞笑 / 奇幻 / 百合 / 恋爱 / 悬疑 / 热血 / 后宫 / 机战 / 轻改 / 偶像 / 治愈 / 异世界」分类；搜索会查询 Bangumi 全站，返回后立即预加载结果封面，在线搜索不可用时回退本地时间表匹配并提示；**更新缓存**会同时预取所有分类，进入推荐页也会后台预热其余分类，之后切换分类无需等待网络；封面统一走图片代理并自动在加速模式与镜像之间快速切换；
-- **Kazumi Files**：下载任务按番剧合并显示，带封面、进度状态汇总和可折叠的剧集列表；媒体文件按同名番剧合并，点击展开选集后播放 / 打开 / 删除；另含已安装规则、规则仓库、网络设置、规则文件查看 / 编辑；
-- **设置**：管理令牌、运行信息与升级，以及合并为单一面板的「同步与镜像源」；面板内通过按钮切换 **Bangumi 同步 / WebDAV 同步 / 镜像源**，镜像可添加、删除、测试并切换当前使用；MCP 服务可以在运行信息中直接启用/关闭，立即生效并写回 `config.toml`。
+- **Subscriptions**: modeled after KazumiWeb's collection page: top category tabs (All / Watching / Wish / Watched / On Hold / Dropped / Cached) with counts, instant search (supports aliases and multiple keywords), sorting (recently updated / anime title / episode progress / cached episode count), and card / list layout switching. Bangumi subscription status can be changed directly from the list or a card. A **Sync** button at the top runs the configured WebDAV sync and Bangumi subscription sync in sequence and refreshes the list. The list shows the update day, recorded episode, and cached episode count; clicking **Start watching** plays local episodes directly (episode 1 by default, the lowest cached episode when it is missing, and resumes the last position when history exists) instead of searching online sources first. **Cached** only shows anime that actually have completed videos in Kazumi files. It also supports update checks, adding / removing subscriptions, **updating full subscription information** (overview / characters / relations / staff / comment text caches, while images are cached only for covers, characters, and relations), **local subscription import / export** (JSON only, or a ZIP containing cached covers and anime text information; imports recognize JSON / ZIP automatically), **download library import / export** (a ZIP containing real video files, cached covers, and anime information; importing fills in missing downloaded subscription entries), and **local cache export / import** (anime details and comment text plus timeline / recommendation caches; does not modify subscriptions, follows, or downloaded files);
+- **History**: lives under **Settings → History** and is modeled after Kazumi's history page, showing online and cached records by most recent viewing time: cover, anime title, episode, watch progress / finished, source, and time. It supports instant search by anime title / episode title / source, online / cached filtering, continue watching (online records re-resolve the original rule and jump to the original route and episode; cached records open the local file directly), deleting a single record, and clearing everything. The history icon at the top of the Subscriptions and Recommendations pages jumps straight to it. The player records progress automatically and seeks to the previous position when the same episode is opened again. With WebDAV enabled and "Sync watch history" checked, progress is merged into `/kazumiSync/uani-history.json` after pause / stop, and deletions and clears are propagated to other devices through tombstone records;
+- **Airing calendar**: shows the current season's anime by weekday;
+- **Timeline**: Bangumi's current-season airing schedule, switchable by weekday, with clickable cards for details; switching weekdays uses the local cache directly. Timeline / recommendation caches can be **exported / imported** separately (ZIP containing cached covers and anime text information);
+- **Recommendations**: the same categories as the original ("popular anime" plus daily / original / school / comedy / fantasy / yuri / romance / mystery / action / harem / mecha / light novel adaptation / idol / healing / isekai); searches query the entire Bangumi site and preload result covers immediately after they are returned; when online search is unavailable, it falls back to local timeline matching and shows a notice. **Update cache** prefetches all categories, and entering the recommendations page also warms the remaining categories in the background, so switching categories later requires no network wait. Covers all go through the image proxy and quickly switch between acceleration modes and mirrors;
+- **Anime search**: modeled after KazumiWeb's search page: a rounded search box fixed at the top, a conditional search entry point, and recent search history. The filter panel supports sorting (heat / rank / score / match), genre tags (including custom tags), airing season or a custom date range, airing weekday, score and rank ranges, and local filters for "hide watched / dropped". Results are shown in a cover grid with scores and years, support paginated loading, and open anime details directly;
+- **Settings**: modeled after Kazumi's settings page, with grouped navigation under "App / Resources / Other" (Sync & Mirrors, History, Kazumi Files, Runtime & Update, Data & Management). Selecting a group shows its panel on the right; on mobile it becomes a two-column grid. Existing features such as admin token, sync and mirrors, and runtime information and upgrades are all preserved;
+- **Settings → Sync & Mirrors**: buttons switch between **Bangumi Sync / WebDAV Sync / Mirrors**; mirrors can be added, removed, tested, and switched. The WebDAV panel can separately enable "Sync collection status" and "Sync watch history"; watch history is enabled by default and syncs automatically after playback progress changes with a delay;
+- **Settings → History**: the formerly standalone history page is now merged into settings. It supports instant search by anime title / episode title / source, online / cached filtering, continue watching, deleting a single record, and clearing everything. The history icon at the top of the Subscriptions and Recommendations pages jumps straight to it;
+- **Settings → Runtime & Update**: check the version, specify a version, upgrade from remote / local source, and sync source; the MCP service can be enabled / disabled directly and takes effect immediately, writing back to `config.toml`;
+- **Settings → Kazumi Files**: the formerly standalone files page is now merged into settings. Download tasks are grouped by anime with covers, progress summaries, and collapsible episode lists; media files are grouped by anime title and can be expanded to play / open / delete episodes. It also includes installed rules, the rule repository, network settings, and rule file viewing / editing;
+- **Settings → Data & Management**: admin token and cache export / import / cleanup.
 
-详情弹窗和图片预览都会限制在视口内，图片使用自适应缩放，不需要左右滚动条。图片预览支持「上一张 / 下一张」按钮，也可以使用键盘左右方向键切换。详情页支持通过按钮切换：
+Detail dialogs and image previews stay within the viewport, and images scale responsively without horizontal scrollbars. Image previews support previous / next buttons and the left / right arrow keys. Detail pages can switch between:
 
-- **概述**：封面、评分、排名、放送日期、标签、简介、Bangumi infobox 详细信息；
-- **吐槽**：用户短评、评分、时间；
-- **角色**：角色图片、关系、声优；角色图片和制作人员头像可点击放大查看；
-- **关联**：关联条目，可继续点开查看；
-- **制作人员**：导演、脚本、原作等制作信息。
+- **Overview**: cover, score, rank, air date, tags, synopsis, and Bangumi infobox details;
+- **Comments**: user comments, scores, and timestamps; comments also parse BBCode and support clicking `[img]` images to enlarge them;
+- **Characters**: character images, relations, and voice actors; character images and staff avatars can be clicked to enlarge;
+- **Related**: related subjects that can be opened for further viewing;
+- **Staff**: director, script, original work, and other production information.
 
-「追番」和「放送日历」的卡片可以直接点开同一个详情弹窗；弹窗顶部提供「上一部 / 下一部」按钮，可在当前追番筛选结果或当前日历日内连续切换。时间表 / 推荐详情会自动预取相邻条目，更新缓存后上一部 / 下一部无需等待网络。本地视频播放器会显示「已缓存 N 集」，并列出可点击的本地剧集，点击即可切换播放。播放页参考 KazumiWeb：宽屏时视频在左、选集 / 评论 / 弹幕面板在右，窄屏时上下排列；选集面板内可直接切换播放来源与线路，支持列表 / 网格视图切换；点击圆形下载图标会打开集数选择弹窗，可手动勾选或全选后批量下载；提供上一集 / 下一集、倍速、画面比例、全屏、画中画与重新解析控制，并支持空格、方向键、F、M、P 快捷键。在线播放会自动按 Bangumi 条目和集数匹配弹弹play 弹幕，在视频上以滚动 / 顶部 / 底部弹幕渲染；弹幕面板可开关弹幕、调整字号 / 不透明度 / 滚动时长，也可以手动搜索并切换弹幕源。播放器的「评论」面板会加载当前分集的 Bangumi 评论，支持切换分集、正序 / 倒序和显示回复。封面会下载到本地 `.cover`，详情数据首次读取后缓存到数据库，之后可离线预览。未自动匹配到 Bangumi 条目时，可在弹窗中手动输入 bgm.tv 条目 ID 或链接进行关联。已经订阅的番剧会在时间表 / 推荐 / 日历详情中自动识别，显示「订阅中」和「取消订阅」，不会再出现「添加订阅」。取消订阅时会同时清除该条目在 Bangumi 的收藏状态（想看 / 看过 / 在看 / 搁置 / 抛弃）；如果未配置 Access Token，则至少清除本地缓存并提示远程状态未清理。
+Cards on **Subscriptions** and **Airing Calendar** open the same detail dialog directly; the top of the dialog provides previous / next buttons to move continuously through the current subscription filter results or the current calendar day. The **Local info** panel in the detail dialog shows that series' watch history (last watched episode and position, and the number of watched episodes), and local episode buttons are marked as watched. Timeline / recommendation details prefetch adjacent entries automatically, so previous / next does not wait for the network after the cache is updated. The local video player shows "N cached episodes" and lists clickable local episodes; clicking one switches playback. The player page is modeled after KazumiWeb: on wide screens the video is on the left and the episodes / comments / danmaku panels are on the right; on narrow screens they stack vertically. The episode panel can switch playback sources and routes directly and supports list / grid views. Clicking the round download icon opens an episode picker where episodes can be selected manually or all at once for batch download. It provides previous / next episode, playback rate, aspect ratio, fullscreen, picture-in-picture, and re-parse controls, and supports the Space, arrow key, F, M, and P shortcuts. Online playback automatically matches danmaku from Dandanplay by Bangumi subject and episode and renders them as scrolling / top / bottom danmaku over the video. The danmaku panel can toggle danmaku, adjust font size / opacity / scroll duration, and manually search and switch danmaku sources. Both online and local playback write watch history automatically, and reopening the same episode seeks to the previous position. The player's episode source list shows only the best-matching result for each rule. The player's **Comments** panel loads Bangumi comments for the current episode, supports switching episodes, ascending / descending order, and showing replies. Comments are rendered in Kazumi's comment-card style, parsing BBCode bold / italic / color / links / quotes / spoiler masks; replies are collapsed to the first two by default and the rest can be expanded, and `[img]` images are displayed directly and can be clicked to preview enlarged within the current comment's image group. Covers are downloaded to a local `.cover` file, and detail data is cached in the database after the first read for offline preview. When a Bangumi subject is not matched automatically, you can manually enter a bgm.tv subject ID or URL in the dialog to link it. Already-subscribed anime is recognized automatically in timeline / recommendation / calendar details, showing "Subscribed" and "Unsubscribe" instead of "Add subscription". Unsubscribing also clears the Bangumi collection status for that subject (wish / watched / watching / on hold / dropped); if no Access Token is configured, at least the local cache is cleared and a notice says the remote status was not cleared.
 
-**本地播放器**：播放本地剧集时，播放器顶部会出现 **本地播放器** 按钮，点击后由 `uani http` 所在机器启动外部播放器（例如 mpv / VLC / PotPlayer / IINA）。默认会自动探测常见播放器；也可以显式配置：
+**Local player**: when playing local episodes, a **Local player** button appears at the top of the player. Clicking it launches an external player on the machine running `uani http` (for example mpv / VLC / PotPlayer / IINA). Common players are detected automatically by default; you can also configure one explicitly:
 
 ```toml
 [player]
-command = "mpv --fullscreen {path}"   # {path} 会替换为本地视频路径；留空则自动探测
+command = "mpv --fullscreen {path}"   # {path} is replaced with the local video path; leave empty for auto-detection
 ```
 
-Web 页面只把 `save_path` 或 Kazumi Files 目录内的媒体文件交给播放器，并会拒绝目录穿越和 HTTP 链接。打开本地播放器或「新窗口打开」时会自动暂停当前正在播放的视频。加载弹窗提供 **取消** 按钮，可中止正在进行的请求和等待。
+The Web page only hands media files inside `save_path` or the Kazumi file directory to the player, and rejects path traversal and HTTP links. Opening the local player or "Open in new window" automatically pauses the currently playing video. The loading dialog provides a **Cancel** button to abort in-flight requests and waits.
 
-详情弹窗中的 Bangumi 收藏按钮支持切换 **想看 / 看过 / 在看 / 搁置 / 抛弃**，与 Bangumi 官方收藏状态一致；需要先在设置中连接 Bangumi Access Token。在「追番」页面以外（放送日历、Kazumi 时间表、推荐、关联条目等）切换收藏状态时，会自动把该条目添加到 uani 订阅；在「追番」页面内只同步收藏状态。
+The Bangumi collection button in the detail dialog supports switching between **Wish / Watched / Watching / On Hold / Dropped**, matching Bangumi's official collection statuses; a Bangumi Access Token must be connected in settings first. When changing collection status outside the **Subscriptions** page (airing calendar, timeline, recommendations, related subjects, etc.), the subject is automatically added to uani subscriptions; inside the **Subscriptions** page only the collection status is synced.
 
-管理操作需要输入 `[http] admin_token`，令牌仅保存在浏览器 localStorage。旧的外部前端仍可通过 `http.serve_static_files = true` 且 `front_static_path/index.html` 存在时覆盖内置页面。
+Management operations require the `[http] admin_token`, which is stored only in the browser's localStorage. The old external frontend can still override the built-in page when `http.serve_static_files = true` and `front_static_path/index.html` exists.
 
-### WebDAV 同步
+### WebDAV sync
 
-WebDAV 用于在多个 uani 实例之间同步追番收藏状态，使用与 Kazumi 相同的 `/kazumiSync` 目录：
+WebDAV syncs subscription collection status between multiple uani instances using the same `/kazumiSync` directory as Kazumi:
 
 ```bash
 uani config set webdav url --value https://dav.example.com/remote.php/dav/files/user
@@ -351,140 +359,148 @@ uani config set webdav username --value user
 uani config set webdav password --value app-password
 ```
 
-也可以在「设置」页面填写 WebDAV 地址、用户名、密码后点击「立即同步」。支持两种方向：
+You can also fill in the WebDAV URL, username, and password on the **Settings** page and click "Sync now". Two directions are supported:
 
-- **云端 → 本地**（默认）：用云端收藏覆盖本地
-- **本地 → 云端**：用本地收藏覆盖云端
+- **Cloud → Local** (default): overwrite local collections with the cloud copy
+- **Local → Cloud**: overwrite the cloud copy with local collections
 
-同步快照保存在 `/kazumiSync/uani-collectibles.json`，按 `bangumi_id` 保存收藏状态。
+Collection snapshots are saved in `/kazumiSync/uani-collectibles.json`, keyed by `bangumi_id`. Watch history is saved in `/kazumiSync/uani-history.json`, merged by "subject + episode + source" while keeping the newer progress. Delete / clear operations write tombstones so other devices do not merge the records back. History sync is not limited by the collection sync direction and always merges bidirectionally.
 
-### Bangumi 镜像
-
-Bangumi API 镜像可以在设置页或 Kazumi Files → 网络设置中管理，也可以使用 CLI：
-
-```bash
-uani kazumi mirror                                    # 查看列表
-uani kazumi mirror https://api.kazumi.fyi             # 添加并切换
-uani kazumi mirror --add https://api.bgmapi.com       # 只添加
-uani kazumi mirror --remove https://example.com       # 删除
-uani kazumi mirror --test                             # 测试当前镜像
+```toml
+[webdav]
+enabled = true
+sync_collectibles = true
+sync_history = true      # Watch history sync; enabled by default
 ```
 
-镜像列表保存在 `[kazumi]` 段，`bangumi_mirror` 表示当前选择的镜像，`bangumi_mirrors` 是候选列表：
+### Bangumi mirrors
+
+Bangumi API mirrors can be managed on the settings page or in "Settings → Kazumi Files → Network Settings", or from the CLI:
+
+```bash
+uani kazumi mirror                                    # List mirrors
+uani kazumi mirror https://api.kazumi.fyi             # Add and switch
+uani kazumi mirror --add https://api.bgmapi.com       # Add only
+uani kazumi mirror --remove https://example.com       # Remove
+uani kazumi mirror --test                             # Test the current mirror
+```
+
+The mirror list is stored in the `[kazumi]` section; `bangumi_mirror` is the currently selected mirror, and `bangumi_mirrors` is the candidate list:
 
 ```toml
 [kazumi]
-bangumi_mirror = "https://api.kazumi.fyi"   # 当前使用
+bangumi_mirror = "https://api.kazumi.fyi"   # Currently in use
 bangumi_mirrors = [
   "https://api.kazumi.fyi",
   "https://api.bgmapi.com",
 ]
 ```
 
-搜索、详情和吐槽会优先使用当前镜像，并在失败时并发尝试其余镜像；默认镜像列表为 `https://next.bangumi.lat`（p1 时间表 / 详情 / 吐槽）、`https://api.kazumi.fyi`（v0 角色 / 关联 / 推荐）和 `https://api.bgmapi.com`（无需签名的 v0 搜索结果兜底）。不支持的路径会自动切换到兼容镜像。镜像测试会同时检查 `/p1/calendar`、旧版搜索和 `/v0/subjects/253`，避免把返回 HTTP 200 错误 JSON 的地址误判为可用。
+Search, details, and comments prefer the current mirror and concurrently try the remaining mirrors on failure. The default mirror list is `https://next.bangumi.lat` (p1 timeline / details / comments), `https://api.kazumi.fyi` (v0 characters / relations / recommendations), and `https://api.bgmapi.com` (unsigned v0 search fallback). Unsupported paths automatically switch to a compatible mirror. Mirror tests check `/p1/calendar`, legacy search, and `/v0/subjects/253` at the same time, so an address that returns HTTP 200 with error JSON is not mistakenly treated as available.
 
-## 数据源
+## Data sources
 
-- `bangumi_moe`：https://bangumi.moe/
-- `mikan_project`：https://mikanani.me/
-- `dmhy`：https://share.dmhy.org/
+- `bangumi_moe`: https://bangumi.moe/
+- `mikan_project`: https://mikanani.me/
+- `dmhy`: https://share.dmhy.org/
 
-切换数据源会清空番剧、订阅、下载记录和字幕组缓存，与上游 `bgmi source` 行为一致。
+Switching data sources clears anime, subscriptions, download records, and fansub group caches, matching the behavior of upstream `bgmi source`.
 
-## 下载器
+## Downloaders
 
-配置项 `download_delegate` 支持：
+The `download_delegate` configuration supports:
 
 - `aria2-rpc`
 - `transmission-rpc`
 - `qbittorrent-webapi`
 - `deluge-rpc`
-- `noop`（仅记录，不实际下载，适合测试）
+- `noop` (record only, do not actually download; useful for testing)
 
-RPC 地址、端口、用户名、密码等配置项与原版一致。
-
+RPC address, port, username, password, and other settings match the original.
 
 ```python
 from bgmi.script import ScriptBase
 from bgmi.utils import parse_episode
 ```
 
-脚本中的 `ScriptBase.Model`（`bangumi_name`、`update_time`、`cover`、`due_date`、`source`、`bangumi_id`、`subtitle_list`、`max_page`）以及 `get_download_url()` 均按原版方式工作。
+`ScriptBase.Model` in scripts (`bangumi_name`, `update_time`, `cover`, `due_date`, `source`, `bangumi_id`, `subtitle_list`, `max_page`) and `get_download_url()` work as in the original.
 
-- Python 解释器可通过 `UANI_PYTHON` 指定（兼容旧的 `BGMI_PYTHON`）。
-- 如果环境中安装了 `anime_episode_parser`，shim 会优先使用它；否则使用内置回退解析。
+- The Python interpreter can be set with `UANI_PYTHON` (the legacy `BGMI_PYTHON` is also supported).
+- If `anime_episode_parser` is installed in the environment, the shim uses it first; otherwise it uses the built-in fallback parser.
 
 ## HTTP / Web / MCP
 
-Go 版本内置了与上游 `bgmi_http` 对应的 HTTP 服务：
+The Go version includes an HTTP service corresponding to upstream `bgmi_http`:
 
 ```bash
 uani http --address 0.0.0.0 --port 8888
-# 简写
+# Short form
 uani http -a 0.0.0.0 -p 8888
 
-# 不启动 MCP
+# Do not start MCP
 uani http --no-mcp
 
-# 不启动 Web UI，只保留 JSON API 和媒体文件
+# Do not start the Web UI; keep only the JSON API and media files
 uani http --no-web
 
-# 只启动 API（Web 和 MCP 都关闭）
+# Start only the API (both Web and MCP disabled)
 uani http --api-only
 
-# 停止正在运行的 Web 服务（默认 8888 端口）
+# Stop the running Web service (port 8888 by default)
 uani stop
 uani web stop
 uani web stop -p 9999
 ```
 
-默认监听 `0.0.0.0:8888`，同时启动 JSON API、Web UI 和 MCP。启动前会自动创建数据目录、配置文件和数据库。如果端口已被旧的 `uani` 实例占用，启动时会先结束旧进程再重新监听，无需手动 `kill`；也可以在另一个终端用 `uani stop`（或 `uani web stop`）单独停止服务。
+It listens on `0.0.0.0:8888` by default and starts the JSON API, Web UI, and MCP together. Data directories, the configuration file, and the database are created automatically before startup. If the port is already occupied by an old `uani` instance, startup ends the old process before listening again; no manual `kill` is needed. You can also stop the service separately from another terminal with `uani stop` (or `uani web stop`).
 
-需要永久关闭其中某个服务时，可以写配置：
+To permanently disable one of the services, write configuration:
 
 ```bash
 uani config set http disable_web --value true
 uani config set http disable_mcp --value true
 ```
 
-再次设为 `false` 即可恢复。服务启动后会在后台补齐缺失封面；也可以随时手动执行：
+Set them back to `false` to restore them. After the service starts, it fills in missing covers in the background; you can also run this manually at any time:
 
 ```bash
 uani cover
 ```
 
-封面保存在 `cache_path/covers/`，Web 前端通过 `/covers/...` 访问（旧路径 `/bangumi/.cover/...` 仍兼容）。
+Covers are stored in `cache_path/covers/` and accessed by the Web frontend through `/covers/...` (the old path `/bangumi/.cover/...` is still supported).
 
-- Web API：`/api/index/{index|old}`、`/api/player/<bangumi_id>`、`/api/calendar`
-- Kazumi 浏览 API：`/api/kazumi/timeline`、`/api/kazumi/recommend`、`/api/kazumi/recommend/all`、`/api/kazumi/subject/<id>`
-- 番剧详情 API：`/api/kazumi/lookup`、`/api/kazumi/subject/<id>/{characters|staff|relations|comments|episodes|episode-comments}`
-- 弹幕 API：`/api/danmaku?bangumiId=<id>&episode=<n>`（按 Bangumi ID 自动匹配）、`/api/danmaku/search`、`/api/danmaku/episodes`、`/api/danmaku/episode`（弹幕源手动切换）
-- 收藏状态 API：`GET /api/admin/bangumi/collection/<id>`、`POST /api/admin/bangumi/collection`、`POST /api/admin/bangumi/link`
-- 缓存导入 / 导出 API：`GET /api/admin/cache/export`、`POST /api/admin/cache/import`（别名：`/api/admin/bangumi/cache/{export|import}`、`/api/admin/kazumi/cache/{export|import}`）
-- 下载库导入 / 导出 API：`GET /api/admin/kazumi/downloads/export`、`POST /api/admin/kazumi/downloads/import`（ZIP：真实视频文件 + 已缓存封面 + 番剧信息 + 下载记录）
-- 追番备份 API：`GET /api/admin/bangumi/export/bundle`、`POST /api/admin/bangumi/import/bundle`（ZIP：追番列表 + 已缓存封面 + 番剧文字信息）
-- Kazumi 浏览缓存 API：`GET /api/admin/kazumi/browse/export`、`POST /api/admin/kazumi/browse/import`（ZIP：时间表 / 推荐缓存 + 已缓存封面 + 番剧文字信息）
-- 管理 API：`/api/admin/*`，需要 `Authorization: Bearer <admin_token>`
-- 自升级 API：`GET /api/admin/upgrade`（检查版本、源码目录）、`POST /api/admin/upgrade`（`go install`，body 可选 `{"mode":"remote|local","version":"v1.2.3"}`）、`POST /api/admin/upgrade/source`（同步源码，body 可选 `{"version":"v1.2.3"}`）
-- 本地播放器 API：`POST /api/admin/play-local`（body `{"path":"/bangumi/..."}` 或 `{"path":"/kazumi-files/..."}`）
-- 服务开关 API：`GET/PATCH /api/admin/http/settings`（`mcp_enabled`，修改后立即生效并写入配置）
-- 日历订阅：`/resource/calendar.ics`
-- MCP：`POST /mcp`（Streamable HTTP）、`GET /mcp/sse`、`POST /mcp/messages`
-- 内置 Web UI：`/`（随二进制发布，无需安装）
-- 媒体文件：`/bangumi/` 提供 `save_path`，`/kazumi-files/` 提供 Kazumi 下载目录，`/covers/` 提供封面缓存
-- Web 前端静态资源启用 gzip 压缩与长期缓存（HTML 入口保持 no-cache），API 响应不缓存以保证数据实时性
+- Web API: `/api/index/{index|old}`, `/api/player/<bangumi_id>`, `/api/calendar`
+- Kazumi browse API: `/api/kazumi/timeline`, `/api/kazumi/recommend`, `/api/kazumi/recommend/all`, `/api/kazumi/subject/<id>`
+- Anime search API: `/api/bangumi/search?keyword=...&sort=heat&tag=...&airDate=YYYY-MM-DD..YYYY-MM-DD&rank=1..5000&score=7..10&weekday=1,6&offset=0`
+- Anime detail API: `/api/kazumi/lookup`, `/api/kazumi/subject/<id>/{characters|staff|relations|comments|episodes|episode-comments}`
+- Watch history API: `GET /api/history` (`?sync=1` merges from WebDAV first), `GET /api/history/progress?kind=&subject_id=&name=&episode=&source=`, `POST /api/history`, `DELETE /api/history?all=1`, `DELETE /api/history?kind=&subject_id=&name=&source=`
+- Danmaku API: `/api/danmaku?bangumiId=<id>&episode=<n>` (matched automatically by Bangumi ID), `/api/danmaku/search`, `/api/danmaku/episodes`, `/api/danmaku/episode` (manual danmaku source switching)
+- Collection status API: `GET /api/admin/bangumi/collection/<id>`, `POST /api/admin/bangumi/collection`, `POST /api/admin/bangumi/link`
+- Cache import / export API: `GET /api/admin/cache/export`, `POST /api/admin/cache/import` (aliases: `/api/admin/bangumi/cache/{export|import}`, `/api/admin/kazumi/cache/{export|import}`)
+- Download library import / export API: `GET /api/admin/kazumi/downloads/export`, `POST /api/admin/kazumi/downloads/import` (ZIP: real video files + cached covers + anime information + download records)
+- Subscription backup API: `GET /api/admin/bangumi/export/bundle`, `POST /api/admin/bangumi/import/bundle` (ZIP: subscription list + cached covers + anime text information)
+- Kazumi browse cache API: `GET /api/admin/kazumi/browse/export`, `POST /api/admin/kazumi/browse/import` (ZIP: timeline / recommendation caches + cached covers + anime text information)
+- Management API: `/api/admin/*`, requires `Authorization: Bearer <admin_token>`
+- Self-upgrade API: `GET /api/admin/upgrade` (check version and source directory), `POST /api/admin/upgrade` (`go install`; optional body `{"mode":"remote|local","version":"v1.2.3"}`), `POST /api/admin/upgrade/source` (sync source; optional body `{"version":"v1.2.3"}`)
+- Local player API: `POST /api/admin/play-local` (body `{"path":"/bangumi/..."}` or `{"path":"/kazumi-files/..."}`)
+- Service toggle API: `GET/PATCH /api/admin/http/settings` (`mcp_enabled`; changes take effect immediately and are written to the configuration)
+- Calendar subscription: `/resource/calendar.ics`
+- MCP: `POST /mcp` (Streamable HTTP), `GET /mcp/sse`, `POST /mcp/messages`
+- Built-in Web UI: `/` (shipped with the binary; no installation required)
+- Media files: `/bangumi/` serves `save_path`, `/kazumi-files/` serves the Kazumi download directory, `/covers/` serves the cover cache
+- Web frontend static assets use gzip compression and long-term caching (the HTML entry stays no-cache), while API responses are not cached so data stays current
 
-管理 API 和 MCP 使用配置中的 `[http] admin_token`：
+Management APIs and MCP use the `[http] admin_token` from the configuration:
 
 ```bash
 uani config get http admin_token
 ```
 
-启动 HTTP 服务后打开 `http://127.0.0.1:8888/`，在侧边栏「设置」或令牌入口填入该 token 即可管理。
+After starting the HTTP service, open `http://127.0.0.1:8888/` and enter the token in the sidebar "Settings" or token entry to manage anything.
 
-如需使用旧版外部前端，可设置 `http.serve_static_files = true` 并确保 `front_static_path/index.html` 存在。
+To use the legacy external frontend, set `http.serve_static_files = true` and make sure `front_static_path/index.html` exists.
 
-MCP 客户端示例（Codex / Streamable HTTP）：
+MCP client example (Codex / Streamable HTTP):
 
 ```toml
 [mcp_servers.uani]
@@ -492,11 +508,11 @@ url = "http://127.0.0.1:8888/mcp"
 headers = { Authorization = "Bearer <admin_token>" }
 ```
 
-SSE 客户端使用 `http://127.0.0.1:8888/mcp/sse`。可用 MCP tools：上游兼容的 `cal`、`list`、`add`、`delete`、`search`、`update`、`seen`、`seen_forget`、`seen_mark`、`download`、`download_status`、`get_filter`、`set_filter`、`postprocess`、`set_status`，Kazumi 的 `kazumi_catalog`、`kazumi_list`、`kazumi_install`、`kazumi_update`、`kazumi_remove`、`kazumi_get_network`、`kazumi_set_network`、`kazumi_search`、`kazumi_chapters`、`kazumi_download`、`kazumi_download_status`、`kazumi_files`，以及 Bangumi 追番同步的 `bangumi_sync_status`、`bangumi_sync`、`bangumi_set_token`、`bangumi_configure_sync`、`bangumi_logout`。
+SSE clients use `http://127.0.0.1:8888/mcp/sse`. Available MCP tools: the upstream-compatible `cal`, `list`, `add`, `delete`, `search`, `update`, `seen`, `seen_forget`, `seen_mark`, `download`, `download_status`, `get_filter`, `set_filter`, `postprocess`, `set_status`; Kazumi's `kazumi_catalog`, `kazumi_list`, `kazumi_install`, `kazumi_update`, `kazumi_remove`, `kazumi_get_network`, `kazumi_set_network`, `kazumi_search`, `kazumi_chapters`, `kazumi_download`, `kazumi_download_status`, `kazumi_files`; and Bangumi subscription sync's `bangumi_sync_status`, `bangumi_sync`, `bangumi_set_token`, `bangumi_configure_sync`, `bangumi_logout`.
 
-## 配置
+## Configuration
 
-配置使用 TOML，兼容上游 BGmi 5.x 字段，例如：
+The configuration uses TOML and is compatible with upstream BGmi 5.x fields, for example:
 
 ```toml
 data_source = "mikan_project"
@@ -512,29 +528,29 @@ admin_token = "<random token>"
 serve_static_files = false
 disable_web = false
 disable_mcp = false
-# 弹幕（弹弹play 兼容接口）。留空使用官方接口和内置客户端凭证；
-# 也可指向自建代理，并通过 danmaku_app_id / danmaku_app_key 提供凭证。
+# Danmaku (Dandanplay-compatible API). Leave empty to use the official API and built-in client credentials;
+# you can also point it at a self-hosted proxy and provide credentials via danmaku_app_id / danmaku_app_key.
 danmaku_api_url = ""
 danmaku_app_id = ""
 danmaku_app_key = ""
 
 [player]
-command = ""                         # 例如 "mpv --fullscreen {path}"；留空自动探测
+command = ""                         # For example "mpv --fullscreen {path}"; leave empty for auto-detection
 
 [kazumi]
-rule_repository = ""                 # 空值表示官方 KazumiRules 仓库
+rule_repository = ""                 # Empty means the official KazumiRules repository
 bangumi_acceleration = "mirror"      # direct / ech / mirror
-bangumi_mirror = "https://next.bangumi.lat"   # 当前使用的 Bangumi 镜像（p1 默认）
+bangumi_mirror = "https://next.bangumi.lat"   # Current Bangumi mirror (p1 default)
 bangumi_mirrors = ["https://next.bangumi.lat", "https://api.kazumi.fyi", "https://api.bgmapi.com"]
 rules_mirror = "ghProxy"             # ghProxy / ghfast / gitcode / direct
 image_acceleration = "ech"           # direct / ech / mirror
 
 [bangumi]
-access_token = ""                    # Bangumi 个人令牌，uani sync login 会写入
+access_token = ""                    # Bangumi personal token; written by uani sync login
 username = ""
 sync_types = ["wish", "watched", "watching", "on_hold", "dropped"]
 sync_types_version = 2
-sync_enabled = false                 # 为 true 时 uani update 前自动同步
+sync_enabled = false                 # When true, uani update syncs automatically before running
 last_sync = 0
 
 [webdav]
@@ -543,39 +559,40 @@ username = ""
 password = ""
 enabled = false
 sync_collectibles = true
+sync_history = true
 last_sync = 0
 ```
 
-环境变量使用 `UANI_` 前缀（如 `UANI_SAVE_PATH`、`UANI_DB_PATH`、`UANI_DOWNLOAD_DELEGATE`、`UANI_DATA_SOURCE`、`UANI_BANGUMI_ACCESS_TOKEN` 等）。为便于从 BGmi 迁移，旧的 `BGMI_` 前缀仍会被识别。
+Environment variables use the `UANI_` prefix (for example `UANI_SAVE_PATH`, `UANI_DB_PATH`, `UANI_DOWNLOAD_DELEGATE`, `UANI_DATA_SOURCE`, `UANI_BANGUMI_ACCESS_TOKEN`, etc.). To ease migration from BGmi, the old `BGMI_` prefix is still recognized.
 
-## 数据库迁移
+## Database migration
 
-首次运行或执行 `uani install` / `uani upgrade` 时，会自动识别 v4 数据库并迁移到 v5：
+On the first run or when running `uani install` / `uani upgrade`, a v4 database is detected automatically and migrated to v5:
 
-- `bangumi`：`keyword` → `id`，`update_time` → `update_day`
-- `followed`：单集 `episode` → 剧集集合 `episodes`，并合并旧 `filter` 表
-- `download`：`name` → `bangumi_name`，新增 `task_id`
+- `bangumi`: `keyword` → `id`, `update_time` → `update_day`
+- `followed`: single `episode` → the `episodes` set, merging the old `filter` table
+- `download`: `name` → `bangumi_name`, adding `task_id`
 
-迁移后旧 `cover` 目录会重命名为 `.cover`。
+After migration, the old `cover` directory is renamed to `.cover`.
 
-## 开源许可
+## License
 
-本项目基于 [GPL-3.0-only](LICENSE) 开源。
+This project is open source under [GPL-3.0-only](LICENSE).
 
 `SPDX-License-Identifier: GPL-3.0-only`
 
-## 测试
+## Testing
 
 ```bash
 go test ./...
 go vet ./...
 ```
 
-测试覆盖配置自动初始化、剧集/季度解析、数据源 HTML/XML 解析、控制器、数据库迁移、路径格式化、Kazumi 规则仓库/加速、Kazumi XPath/API 规则解析、Bangumi 剧情详情/角色/制作人员/关联缓存、缓存导入/导出、追番备份、下载库导入/导出、Kazumi 媒体文件元数据、收藏状态切换、内置 Web UI、Bangumi 追番同步，以及可选的 Python 脚本兼容（无 Python 时自动跳过）。
+Tests cover automatic configuration initialization, episode/season parsing, data-source HTML/XML parsing, controllers, database migration, path formatting, the Kazumi rule repository/acceleration, Kazumi XPath/API rule parsing, Bangumi story details/characters/staff/relations caching, cache import/export, subscription backup, download library import/export, Kazumi media file metadata, collection status switching, the built-in Web UI, Bangumi subscription sync, and optional Python script compatibility (skipped automatically when Python is unavailable).
 
-## 与上游的说明
+## Notes on upstream compatibility
 
-- 上游的 FastAPI Web 服务与 MCP 入口已由 `uani http` 以原生 Go 实现，接口路径和行为尽量保持兼容。
-- `uani install` 会安装 crontab，与上游一致；如不希望修改 crontab，可使用测试环境或手动执行其他初始化步骤。
-- Python 脚本导入路径仍为 `bgmi.*`，以保持脚本兼容。
-- CLI 提示信息保持上游英文风格。
+- The upstream FastAPI Web service and MCP entry point are implemented natively in Go by `uani http`, with API paths and behavior kept as compatible as possible.
+- `uani install` installs crontab, matching upstream; if you do not want to modify crontab, use a test environment or run the other initialization steps manually.
+- Python script import paths remain `bgmi.*` to preserve script compatibility.
+- CLI messages keep the upstream English style.

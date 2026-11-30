@@ -1001,6 +1001,16 @@ func TestKazumiTimelineRecommendAndSubject(t *testing.T) {
 	}
 }
 
+func TestCoverCacheFileRejectsTraversal(t *testing.T) {
+	setupHTTPTest(t)
+	if file, ok := coverCacheFile("https://lain.bgm.tv/pic/cover/l/a.jpg"); !ok || !strings.Contains(file, filepath.Join("lain.bgm.tv", "pic", "cover", "l", "a.jpg")) {
+		t.Fatalf("coverCacheFile = %q, %v", file, ok)
+	}
+	if file, ok := coverCacheFile("https://lain.bgm.tv/../../../escape.jpg"); ok {
+		t.Fatalf("coverCacheFile escaped to %q", file)
+	}
+}
+
 func TestImageProxyRejectsNonBangumiURLs(t *testing.T) {
 	setupHTTPTest(t)
 	server := httptest.NewServer(Handler())

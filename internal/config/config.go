@@ -115,6 +115,7 @@ type WebDAVConfig struct {
 	Password         string `toml:"password" json:"password"`
 	Enabled          bool   `toml:"enabled" json:"enabled"`
 	SyncCollectibles bool   `toml:"sync_collectibles" json:"sync_collectibles"`
+	SyncHistory      bool   `toml:"sync_history" json:"sync_history"`
 	SyncDirection    string `toml:"sync_direction" json:"sync_direction"`
 	LastSync         int64  `toml:"last_sync" json:"last_sync"`
 }
@@ -293,6 +294,7 @@ func defaultConfig() Config {
 			Password:         env("UANI_WEBDAV_PASSWORD", ""),
 			Enabled:          envBool("UANI_WEBDAV_ENABLED", false),
 			SyncCollectibles: envBool("UANI_WEBDAV_SYNC_COLLECTIBLES", true),
+			SyncHistory:      envBool("UANI_WEBDAV_SYNC_HISTORY", true),
 			SyncDirection:    env("UANI_WEBDAV_SYNC_DIRECTION", "download"),
 		},
 		Lang: env("UANI_LANG", "zh_cn"),
@@ -373,6 +375,12 @@ func Load() error {
 		}
 	}
 	changed := migrateWebDAVDirection()
+	// Older configs predate watch-history sync; enable it once so existing
+	// WebDAV users get the new feature without editing config.toml.
+	if !strings.Contains(string(data), "sync_history") {
+		Cfg.WebDAV.SyncHistory = true
+		changed = true
+	}
 	if migrateBangumiMirrors() {
 		changed = true
 	}

@@ -436,12 +436,16 @@ func apiRouter(w http.ResponseWriter, r *http.Request) {
 		handleCalendar(w, r)
 	case r.Method == http.MethodGet && path == "image":
 		handleImage(w, r)
+	case path == "history" || strings.HasPrefix(path, "history/"):
+		apiHistoryRouter(w, r, strings.TrimPrefix(strings.TrimPrefix(path, "history"), "/"))
 	case r.Method == http.MethodGet && path == "kazumi/timeline":
 		handleKazumiTimeline(w, r)
 	case r.Method == http.MethodGet && path == "kazumi/recommend/all":
 		handleKazumiRecommendCategories(w, r)
 	case r.Method == http.MethodGet && path == "kazumi/recommend":
 		handleKazumiRecommend(w, r)
+	case r.Method == http.MethodGet && path == "bangumi/search":
+		handleBangumiSearch(w, r)
 	case r.Method == http.MethodGet && path == "kazumi/lookup":
 		handleKazumiLookup(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "kazumi/subject/"):
