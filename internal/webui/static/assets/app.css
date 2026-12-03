@@ -325,6 +325,11 @@ details[open] > summary .media-chevron { transform: rotate(180deg); }
   background: linear-gradient(100deg, rgba(139,124,255,.24), rgba(82,215,255,.1));
   box-shadow: inset 0 0 0 1px rgba(139,124,255,.35);
 }
+.cat-tab-icon {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 9px 10px;
+}
+.cat-tab-icon svg { width: 16px; height: 16px; fill: currentColor; }
 .collect-count { flex-shrink: 0; color: var(--muted); font-size: 13px; font-weight: 700; padding-right: 4px; }
 .collect-controls { display: flex; align-items: center; gap: 10px; margin: 10px 0 18px; flex-wrap: wrap; }
 .collect-controls .collect-search { flex: 1; min-width: 200px; max-width: 360px; }

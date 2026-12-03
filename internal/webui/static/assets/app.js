@@ -42,7 +42,7 @@
     activeMirror: "",
     mcp: {},
     settingsTab: "bangumi",
-    settingsSection: ["sync", "history", "files", "runtime", "data"].includes(localStorage.getItem("uani_settings_section") || "")
+    settingsSection: ["sync", "history", "openlist", "files", "runtime", "data"].includes(localStorage.getItem("uani_settings_section") || "")
       ? localStorage.getItem("uani_settings_section")
       : "sync",
     calendar: {},
@@ -77,6 +77,23 @@
       observer: null,
     },
     files: { tab: "tasks", tasks: [], files: [], rules: [], catalog: [], catalogLoaded: false, settings: null, loaded: false, taskGroupOpen: {} },
+    openlist: {
+      status: null,
+      statusLoaded: false,
+      path: "/",
+      entries: [],
+      loading: false,
+      loaded: false,
+      error: "",
+      page: 1,
+      perPage: 200,
+      total: 0,
+      view: "browse",
+      searchResults: null,
+      searchKeyword: "",
+      matches: {},
+      matchPromises: {},
+    },
     detail: { subjectId: 0, subject: null, local: null, name: "", tab: "overview", sections: {}, history: { items: [], loading: false, error: "" }, collectionType: 0, collectionLoaded: false, navItems: [], navIndex: -1 },
     watch: { name: "", loading: false, sources: [], selected: null, roads: [], error: "" },
     history: { items: [], loading: false, filter: "all", query: "", loaded: false, error: "" },
@@ -104,6 +121,7 @@
     calendar: { title: "放送日历", subtitle: "本周新番更新时间表", render: renderCalendar },
     timeline: { title: "时间表", subtitle: "Bangumi 番剧放送时间表（支持往季）", render: renderKazumiTimeline },
     recommend: { title: "推荐", subtitle: "Bangumi 热门与高分番剧", render: renderKazumiRecommend },
+    openlist: { title: "网盘", subtitle: "浏览 OpenList 中的番剧并直接播放", render: renderOpenListPage },
     search: { title: "番剧搜索", subtitle: "按名称和条件查找 Bangumi 番剧", render: renderSearchPage },
     settings: { title: "设置", subtitle: "管理令牌、同步、历史记录、运行信息与 Kazumi 文件", render: renderSettings },
   };
@@ -470,8 +488,15 @@
 
   const HISTORY_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6a7 7 0 1 1 2.05 4.95l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></svg>';
 
-  function historyJumpButton() {
-    return `<button class="icon-btn history-jump" type="button" data-action="go-history" title="历史记录" aria-label="历史记录">${HISTORY_ICON}</button>`;
+  const OPENLIST_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 6 20h13a5 5 0 0 0 .35-9.96zM19 18H6a4 4 0 0 1-.33-7.98l1.06-.09.5-.93A5.5 5.5 0 0 1 12 6a5.49 5.49 0 0 1 5.36 4.28l.24 1.17 1.19.08A3 3 0 0 1 19 18z"/></svg>';
+
+  function historyJumpButton(tabStyle = false) {
+    const className = tabStyle ? "cat-tab cat-tab-icon" : "icon-btn history-jump";
+    return `<button class="${className}" type="button" data-action="go-history" title="历史记录" aria-label="历史记录">${HISTORY_ICON}</button>`;
+  }
+
+  function openListJumpButton() {
+    return `<button class="cat-tab cat-tab-icon" type="button" data-action="go-openlist-page" title="OpenList 网盘" aria-label="OpenList 网盘">${OPENLIST_ICON}</button>`;
   }
 
   // Hovering previous/next gives the background prefetch a head start.
@@ -662,6 +687,50 @@
       case "start-watching":
         await startWatching(target.dataset.name);
         break;
+      case "openlist-refresh":
+        await loadOpenListDirectory(state.openlist.path, true, state.openlist.page);
+        break;
+      case "openlist-reload":
+        await renderOpenListPage(true);
+        break;
+      case "openlist-open":
+        await loadOpenListDirectory(target.dataset.path || "/", true, 1);
+        break;
+      case "openlist-play":
+        playOpenListFile(target.dataset.path || "", target.dataset.name || "");
+        break;
+      case "openlist-search":
+        await searchOpenList();
+        break;
+      case "openlist-search-clear":
+        state.openlist.view = "browse";
+        state.openlist.searchResults = null;
+        state.openlist.searchKeyword = "";
+        renderOpenListPage(true);
+        break;
+      case "openlist-prev":
+        if (state.openlist.page > 1) await loadOpenListDirectory(state.openlist.path, false, state.openlist.page - 1);
+        break;
+      case "openlist-next":
+        await loadOpenListDirectory(state.openlist.path, false, state.openlist.page + 1);
+        break;
+      case "openlist-settings":
+      case "go-openlist-settings":
+        state.settingsSection = "openlist";
+        navigate("#/settings");
+        break;
+      case "go-openlist-page":
+        navigate("#/openlist");
+        break;
+      case "go-subscriptions":
+        navigate("#/subscriptions");
+        break;
+      case "save-openlist":
+        await saveOpenListSettings();
+        break;
+      case "test-openlist":
+        await testOpenListConnection();
+        break;
       case "watch-source":
         await loadWatchChapters(Number(target.dataset.index));
         break;
@@ -743,6 +812,9 @@
           state.playerContext = null;
           renderWatch();
         } else if (state.playerContext && state.playerContext.kind === "files") {
+          state.playerContext = null;
+          closeDialog(modal);
+        } else if (state.playerContext && state.playerContext.kind === "openlist") {
           state.playerContext = null;
           closeDialog(modal);
         } else if (state.playerContext && state.detail && state.detail.local) renderLocalWatch();
@@ -898,6 +970,9 @@
         localStorage.setItem("uani_timeline_filter_watched", "0");
         localStorage.setItem("uani_timeline_filter_watching", "0");
         renderTimelineContent();
+        break;
+      case "search-tag":
+        searchByTag(target.dataset.tag || "");
         break;
       case "search-filter":
         openSearchFilterDialog();
@@ -1198,7 +1273,7 @@
     titleEl.textContent = route.title;
     subtitleEl.textContent = route.subtitle;
     setActions("");
-    $$(".nav-item, .nav-search").forEach((item) => item.classList.toggle("active", item.dataset.route === state.route));
+    $$(".nav-item, .nav-search").forEach((item) => item.classList.toggle("active", item.dataset.route === state.route || (state.route === "openlist" && item.dataset.route === "subscriptions")));
     sidebar.classList.remove("open");
     document.body.classList.remove("sidebar-open");
     if (state.timer) { clearInterval(state.timer); state.timer = null; }
@@ -1244,7 +1319,6 @@
 
   async function renderSubscriptions(force = false) {
     setActions(`
-      ${historyJumpButton()}
       <button class="btn" data-action="refresh">刷新</button>
       <button class="btn" data-action="sync-follows" title="同步 Bangumi 追番与 WebDAV 收藏">同步</button>
       <button class="btn" data-action="cache-followed">更新追番信息</button>
@@ -1312,6 +1386,8 @@
         <div class="collect-head">
           <div class="cat-tabs" role="tablist">
             ${collectTabs.map(([value, label]) => `<button class="cat-tab ${filter === value ? "is-active" : ""}" type="button" role="tab" aria-selected="${filter === value}" data-action="subscription-filter" data-type="${value}">${label}</button>`).join("")}
+            ${openListJumpButton()}
+            ${historyJumpButton(true)}
           </div>
           <div class="collect-count" id="collect-count"></div>
         </div>
@@ -1532,10 +1608,15 @@
   }
 
   function episodeSummary(item, downloadedOnly = false) {
+    const playerEpisodes = Object.keys(item.player || {}).filter((episode) => {
+      if (!downloadedOnly) return true;
+      const entry = (item.player || {})[episode];
+      return !entry || entry.kind !== "openlist";
+    });
     const source = [
       ...(!downloadedOnly && Array.isArray(item.episodes) ? item.episodes : []),
       ...(Array.isArray(item.kazumi_episodes) ? item.kazumi_episodes : []),
-      ...Object.keys(item.player || {}),
+      ...playerEpisodes,
     ];
     const episodes = [...new Set(source.map(Number).filter((n) => n > 0))].sort((a, b) => a - b);
     if (!episodes.length) return "0 集";
@@ -1572,7 +1653,8 @@
       if (navIndex >= 0) navItems[navIndex] = { name: item.bangumi_name || navItems[navIndex].name, local: item };
       if (state.detail && state.detail.name === (item.bangumi_name || name)) {
         const before = JSON.stringify({ player: state.detail.local && state.detail.local.player, ep: state.detail.local && state.detail.local.episode, d: state.detail.local && state.detail.local.downloaded, ke: state.detail.local && state.detail.local.kazumi_episodes });
-        state.detail.local = { ...(state.detail.local || {}), ...item };
+        const previousPlayer = (state.detail.local && state.detail.local.player) || {};
+        state.detail.local = { ...(state.detail.local || {}), ...item, player: { ...previousPlayer, ...(item.player || {}) } };
         const after = JSON.stringify({ player: state.detail.local.player, ep: state.detail.local.episode, d: state.detail.local.downloaded, ke: state.detail.local.kazumi_episodes });
         if (before !== after) renderDetail();
       }
@@ -2243,7 +2325,7 @@
         </div>
         <button class="btn small" type="button" data-action="player-fullscreen">全屏</button>
         ${pip ? `<button class="btn small" type="button" data-action="player-pip">画中画</button>` : ""}
-        ${context.kind === "local" ? `<button class="circle-icon-btn" type="button" data-action="player-reload" title="重新加载视频" aria-label="重新加载视频">${reloadIcon}</button>` : ""}
+        ${context.kind === "local" || context.kind === "openlist" ? `<button class="circle-icon-btn" type="button" data-action="player-reload" title="重新加载视频" aria-label="重新加载视频">${reloadIcon}</button>` : ""}
         ${context.kind === "online" ? `<button class="btn small" type="button" data-action="player-reload">重新解析</button>` : ""}
         <span class="player-controls-sep"></span>
         ${heart}
@@ -2258,7 +2340,7 @@
       .map((episode) => {
         const entry = local.player[episode] || {};
         const label = formatEpisodeNumber(episode);
-        return { episode: label, number: Number(episode) || 0, path: entry.path || "", title: `${name} EP${label}` };
+        return { episode: label, number: Number(episode) || 0, path: entry.path || "", title: `${name} EP${label}`, kind: entry.kind || "" };
       })
       .filter((entry) => entry.path);
     return {
@@ -2267,6 +2349,7 @@
       displayName: subject.name_cn || subject.name || local.display_name || name,
       cover: (subject.images && (subject.images.large || subject.images.common)) || local.cover || "",
       episodes,
+      openListCount: episodes.filter((entry) => entry.kind === "openlist").length,
       subjectId: Number(state.detail.subjectId) || Number(local.subject_id) || 0,
       total: Math.floor(Number(state.detail.subject && state.detail.subject.eps) || Number(local.total_episodes) || Number(local.eps) || 0),
       current: "",
@@ -2531,7 +2614,7 @@
   // Record playback position so the history page can resume online and local
   // episodes. Progress is written at most every 10 seconds and on pause/end.
   function bindPlayerHistory(video, context, title) {
-    if (!video || !context) return;
+    if (!video || !context || context.noHistory) return;
     const isOnline = context.kind === "online";
     const identity = {
       kind: isOnline ? "online" : "offline",
@@ -2602,14 +2685,18 @@
     const episodeBadge = episodeLabel ? `<span class="badge good">${esc(episodeLabel)}</span>` : "";
     const contextBadge = !state.playerContext ? "" : state.playerContext.kind === "online"
       ? `<span class="badge good">${esc(state.playerContext.rule || "在线")}${state.playerContext.sourceName ? ` · ${esc(state.playerContext.sourceName)}` : ""}</span>`
-      : `<span class="badge good">已缓存 ${state.playerContext.episodes.length} 集</span>`;
-    const isAbsolute = absolute || /^https?:\/\//i.test(path) || /^\/(?:kazumi-files|bangumi)\//.test(path);
+      : state.playerContext.kind === "openlist"
+        ? `<span class="badge good">OpenList ${state.playerContext.episodes.length} 集</span>`
+        : Number(state.playerContext.openListCount) > 0
+          ? `<span class="badge good">${state.playerContext.episodes.length - Number(state.playerContext.openListCount)} 本地 · ${Number(state.playerContext.openListCount)} 网盘</span>`
+          : `<span class="badge good">已缓存 ${state.playerContext.episodes.length} 集</span>`;
+    const isAbsolute = absolute || /^https?:\/\//i.test(path) || /^\/(?:kazumi-files|bangumi)\//.test(path) || /^\/api\/openlist\/stream(?:\?|$)/.test(path);
     let src = isAbsolute ? path : `/bangumi${path.startsWith("/") ? "" : "/"}${path}`;
     if (!/^https?:\/\//i.test(src)) {
       src = encodePathSegments(src);
     }
     const isHLS = /\.m3u8(\?|$)/i.test(src);
-    const localPath = !absolute || /^\/(?:bangumi|kazumi-files)\//.test(path) ? path : "";
+    const localPath = (!absolute || /^\/(?:bangumi|kazumi-files)\//.test(path)) && !/^\/api\/openlist\/stream(?:\?|$)/.test(path) ? path : "";
     const localButton = localPath ? `<button class="btn small" type="button" data-action="play-local-player" data-path="${esc(localPath)}">本地播放器</button>` : "";
     const panel = playerPanelTemplate(state.playerContext);
     modalBody.innerHTML = `
@@ -4735,8 +4822,14 @@
         applySearchFilters(draft);
       });
     }
-    if (state.search.submitted) renderSearchResults();
-    else renderSearchIdle();
+    if (state.search.pendingLoad && state.search.submitted) {
+      state.search.pendingLoad = false;
+      loadSearchPage(true);
+    } else if (state.search.submitted) {
+      renderSearchResults();
+    } else {
+      renderSearchIdle();
+    }
     syncSearchClearButton();
     ensureSearchCollections().catch(() => {});
     if (!state.search.submitted) setTimeout(() => { try { if (input) input.focus(); } catch (_) {} }, 60);
@@ -4914,6 +5007,30 @@
     if (next.keyword) pushSearchHistory(next.keyword);
     window.scrollTo({ top: 0, behavior: "smooth" });
     loadSearchPage(true);
+  }
+
+  // Detail-page tag chips jump to 番剧搜索 with that tag preselected.
+  function searchByTag(tag) {
+    const value = String(tag || "").trim();
+    if (!value) return;
+    closeDialog(modal);
+    const filter = defaultSearchFilter("");
+    filter.tags = [value];
+    if (state.route === "search") {
+      applySearchFilters(filter);
+      return;
+    }
+    const S = state.search;
+    S.filter = cloneSearchFilter(filter);
+    S.submitted = cloneSearchFilter(filter);
+    S.items = [];
+    S.offset = 0;
+    S.hasMore = false;
+    S.error = "";
+    S.loading = false;
+    S.generation++;
+    S.pendingLoad = true;
+    navigate("#/search");
   }
 
   function openSearchSortMenu(anchor) {
@@ -5727,6 +5844,7 @@
         if (alive()) {
           state.detail.loading = false;
           renderDetail();
+          loadOpenListEpisodesForDetail().catch(() => {});
         }
       }
       if (alive()) loadDetailHistory(requestId, controller.signal);
@@ -5787,7 +5905,11 @@
     const cleared = clearedCollections.has(Number(state.detail.subjectId));
     if (subject && subject.subscription && !cleared) {
       const current = state.detail.local || {};
-      state.detail.local = { ...current, ...subject.subscription };
+      state.detail.local = {
+        ...current,
+        ...subject.subscription,
+        player: { ...(current.player || {}), ...(subject.subscription.player || {}) },
+      };
     }
     if (cleared) {
       state.detail.collectionType = 0;
@@ -5844,12 +5966,15 @@
     const name = detailName();
     const cover = detailCover();
     const score = Number(subject.score || local.score || 0);
-    const metaTags = (subject.meta_tags || []).map((tag) => `<span class="badge muted">${esc(tag)}</span>`).join("");
+    const metaTags = (subject.meta_tags || []).map((tag) => `<button class="badge muted clickable" type="button" style="border:0" data-action="search-tag" data-tag="${esc(tag)}" title="在番剧搜索中查找「${esc(tag)}」">${esc(tag)}</button>`).join("");
+    const openListLine = local.openlist_matched && !local.bangumi_name && !local.name
+      ? `<span class="badge">OpenList</span><span class="muted small">已匹配 ${localPlayerEntries().length} 集</span>`
+      : "";
     const localLine = local.bangumi_name
       ? `<span class="badge">订阅中</span><span class="muted small">更新日 ${esc(dayName(local.update_day))} · EP ${Number(local.episode || 0)}</span>`
       : local.name
         ? `<span class="badge">放送日历</span><span class="muted small">${esc(dayName(local.update_day || ""))} · EP ${Number(local.episode || 0)}</span>`
-        : "";
+        : openListLine;
     const collection = state.detail.subjectId ? `
       <div class="collection-switch" style="margin-top:14px">
         <span class="muted small" style="margin-right:6px">Bangumi 收藏</span>
@@ -5905,7 +6030,8 @@
     const subject = state.detail.subject || {};
     const local = state.detail.local || {};
     let localBlock = "";
-    if (local.bangumi_name || local.name) {
+    if (local.bangumi_name || local.name || local.openlist_matched) {
+      const hasLocalMeta = !!(local.bangumi_name || local.name);
       const player = local.player || {};
       const episodes = Object.keys(player).sort((a, b) => Number(a) - Number(b));
       const history = state.detail.history || {};
@@ -5944,12 +6070,12 @@
         const watched = watchedByEpisode.get(Number(ep));
         const watchedClass = watched ? " is-watched" : "";
         const watchedTitle = watched ? ` title="${esc(`已看：${historyProgressText(watched)}`)}"` : "";
-        return `<button class="episode-btn${watchedClass}"${watchedTitle} data-action="play-episode" data-episode="${esc(label)}" data-title="${esc(local.bangumi_name || local.name)} EP${esc(label)}" data-path="${esc(player[ep].path)}">${esc(label)}</button>`;
+        return `<button class="episode-btn${watchedClass}"${watchedTitle} data-action="play-episode" data-episode="${esc(label)}" data-title="${esc(local.bangumi_name || local.name || state.detail.name || "OpenList")} EP${esc(label)}" data-path="${esc(player[ep].path)}">${esc(label)}</button>`;
       }).join("");
       localBlock = `
         <div class="panel" style="background:rgba(255,255,255,.03);margin-top:16px">
-          <div class="panel-head"><h3>本地信息</h3><span class="badge muted">${local.bangumi_name ? "订阅" : "日历"}</span></div>
-          <div class="meta">
+          <div class="panel-head"><h3>${hasLocalMeta ? "本地信息" : "OpenList 剧集"}</h3><span class="badge muted">${local.bangumi_name ? "订阅" : local.name ? "日历" : "OpenList"}</span></div>
+          ${hasLocalMeta ? `<div class="meta">
             ${local.bangumi_name ? `<div>名称：${esc(local.bangumi_name)}</div>` : ""}
             ${local.display_name ? `<div>显示名：${esc(local.display_name)}</div>` : ""}
             <div>更新日：${esc(dayName(local.update_day || ""))}</div>
@@ -5957,9 +6083,9 @@
             ${local.bangumi_name ? `<div>已安装：${esc(episodeSummary(local, true))}</div>` : ""}
             ${(local.subtitle_group || []).length ? `<div>字幕组：${esc((local.subtitle_group || []).join(" / "))}</div>` : ""}
             ${local.regex ? `<div>正则过滤：<span class="mono">${esc(local.regex)}</span></div>` : ""}
-          </div>
+          </div>` : ""}
           ${historyBlock}
-          ${episodes.length ? `<div class="panel-head" style="margin-top:14px"><h3>本地剧集</h3><span class="muted small">${episodes.length} 集</span></div><div class="episode-grid">${episodeButtons}</div>` : ""}
+          ${episodes.length ? `<div class="panel-head" style="margin-top:14px"><h3>${hasLocalMeta ? "本地剧集" : "可播放剧集"}</h3><span class="muted small">${episodes.length} 集</span></div><div class="episode-grid">${episodeButtons}</div>` : ""}
         </div>`;
     }
     const infoFields = Array.isArray(subject.info_fields) ? subject.info_fields : [];
@@ -5967,7 +6093,7 @@
       <div class="info-grid">
         ${infoFields.map((field) => `<div class="info-key">${esc(field.key)}</div><div class="info-value">${esc(field.value || "-")}</div>`).join("")}
       </div>` : "";
-    const tags = (subject.tags || []).slice(0, 24).map((tag) => `<span class="chip" style="padding:4px 9px">${esc(tag.name)}${tag.count ? ` <span class="muted">${tag.count}</span>` : ""}</span>`).join("");
+    const tags = (subject.tags || []).slice(0, 24).map((tag) => `<button class="chip" type="button" style="padding:4px 9px" data-action="search-tag" data-tag="${esc(tag.name)}" title="在番剧搜索中查找「${esc(tag.name)}」">${esc(tag.name)}${tag.count ? ` <span class="muted">${tag.count}</span>` : ""}</button>`).join("");
     const linkBlock = !state.detail.subjectId ? `
       <div class="panel" style="background:rgba(255,255,255,.03);margin-top:16px">
         <div class="panel-head"><h3>关联 Bangumi 条目</h3></div>
@@ -6323,17 +6449,20 @@
     const name = local.bangumi_name || state.detail.name || "已下载剧集";
     const episodes = localPlayerEntries();
     if (!episodes.length) {
-      toast("这部番还没有下载完成的视频", "warn");
+      toast("这部番还没有可播放的视频", "warn");
       return;
     }
+    const openListCount = episodes.filter((episode) => (local.player[episode] || {}).kind === "openlist").length;
+    const localCount = episodes.length - openListCount;
+    const badgeText = [localCount ? `本地 ${localCount} 集` : "", openListCount ? `OpenList ${openListCount} 集` : ""].filter(Boolean).join(" · ");
     modalBody.innerHTML = `
       <div class="panel-head">
         <button class="btn small" data-action="local-watch-back">← 返回</button>
-        <h2>开始观看</h2><span class="badge good">本地已下载 ${episodes.length} 集</span>
+        <h2>开始观看</h2><span class="badge good">${esc(badgeText)}</span>
         <div class="spacer"></div>
         <button class="btn small" data-action="watch-online" data-name="${esc(name)}">在线搜索更多来源</button>
       </div>
-      <p class="muted small">直接播放 Kazumi 文件 / 本地目录中已经下载好的剧集，不再进行在线搜索。播放器顶部可选择「本地播放器」弹出到 mpv / VLC 等外部播放器。</p>
+      <p class="muted small">直接播放 Kazumi 文件、本地目录或 OpenList 中匹配到的剧集，不再进行在线搜索。播放器顶部可选择「本地播放器」弹出到 mpv / VLC 等外部播放器。</p>
       <div class="episode-grid">${episodes.map((episode) => {
         const entry = local.player[episode] || {};
         const label = formatEpisodeNumber(episode);
@@ -6344,6 +6473,9 @@
   }
 
   async function startWatching(name) {
+    if (!localPlayerEntries().length) {
+      try { await loadOpenListEpisodesForDetail(); } catch (_) {}
+    }
     if (localPlayerEntries().length) {
       const detail = state.detail;
       if (await playLocalWatchDefault(name)) return;
@@ -7737,6 +7869,370 @@
     closeDialog(modal);
   }
 
+  // ---------- OpenList ----------
+  function openListStreamURL(filePath) {
+    return `/api/openlist/stream?path=${encodeURIComponent(filePath)}`;
+  }
+
+  function openListBaseName(value) {
+    const parts = String(value || "").replace(/\/+$/, "").split("/").filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : "OpenList";
+  }
+
+  function openListVisibleEntries() {
+    if (state.openlist.view === "search") return Array.isArray(state.openlist.searchResults) ? state.openlist.searchResults : [];
+    return Array.isArray(state.openlist.entries) ? state.openlist.entries : [];
+  }
+
+  async function ensureOpenListStatus(force = false) {
+    if (!force && state.openlist.statusLoaded) return state.openlist.status;
+    try {
+      state.openlist.status = await api("/api/openlist/status", { timeout: 12000 });
+    } catch (err) {
+      state.openlist.status = { enabled: false, configured: false, error: err.message || String(err) };
+    }
+    state.openlist.statusLoaded = true;
+    return state.openlist.status;
+  }
+
+  function openListBreadcrumbs(status) {
+    const root = String((status && status.root) || "/") || "/";
+    const current = state.openlist.path || root;
+    const relative = root === "/" ? current.replace(/^\/+/, "") : current.slice(root.length).replace(/^\/+/, "");
+    let html = `<button class="chip ${current === root ? "active" : ""}" type="button" data-action="openlist-open" data-path="${esc(root)}">${esc(root === "/" ? "根目录" : openListBaseName(root))}</button>`;
+    let accumulated = root === "/" ? "" : root;
+    for (const segment of relative.split("/").filter(Boolean)) {
+      accumulated += "/" + segment;
+      html += `<span class="muted">/</span><button class="chip" type="button" data-action="openlist-open" data-path="${esc(accumulated)}">${esc(segment)}</button>`;
+    }
+    return html;
+  }
+
+  function openListEntryRow(entry) {
+    const path = entry.path || "";
+    if (entry.is_dir) {
+      return `<div class="row">
+        <div class="grow"><div class="title">📁 ${esc(entry.name || openListBaseName(path))}</div><div class="sub">目录</div></div>
+        <div class="actions"><button class="btn small" type="button" data-action="openlist-open" data-path="${esc(path)}">打开</button></div>
+      </div>`;
+    }
+    if (entry.video) {
+      return `<div class="row">
+        <div class="grow"><div class="title">🎬 ${esc(entry.name || openListBaseName(path))}</div><div class="sub">${formatSize(entry.size)}${entry.modified ? ` · ${esc(entry.modified)}` : ""}</div></div>
+        <div class="actions"><button class="btn small primary" type="button" data-action="openlist-play" data-path="${esc(path)}" data-name="${esc(entry.name || "")}">播放</button></div>
+      </div>`;
+    }
+    return `<div class="row">
+      <div class="grow"><div class="title">${esc(entry.name || openListBaseName(path))}</div><div class="sub">${formatSize(entry.size)}${entry.modified ? ` · ${esc(entry.modified)}` : ""}</div></div>
+      <span class="badge muted">文件</span>
+    </div>`;
+  }
+
+  function openListViewHTML(status) {
+    const searching = state.openlist.view === "search";
+    const entries = openListVisibleEntries();
+    const keyword = state.openlist.searchKeyword || "";
+    const currentLabel = searching
+      ? `搜索：${keyword}`
+      : (state.openlist.path === (status.root || "/") ? "根目录" : openListBaseName(state.openlist.path));
+    const countText = searching
+      ? `${entries.length} 个结果`
+      : `${entries.filter((entry) => entry.is_dir).length} 个目录 · ${entries.filter((entry) => entry.video).length} 个视频`;
+    let body = "";
+    if (state.openlist.error) {
+      body = emptyState("!", state.openlist.error);
+    } else if (state.openlist.loading) {
+      body = `<div class="empty"><span class="spin"></span><div class="muted small" style="margin-top:10px">正在读取 OpenList…</div></div>`;
+    } else if (!entries.length) {
+      body = emptyState("◌", searching ? "没有找到匹配的文件" : "这个目录是空的");
+    } else {
+      body = `<div class="list">${entries.map(openListEntryRow).join("")}</div>`;
+    }
+    const pagination = !searching && state.openlist.total > state.openlist.perPage
+      ? `<div class="toolbar" style="margin-top:14px">
+          <button class="btn small" type="button" data-action="openlist-prev" ${state.openlist.page <= 1 ? "disabled" : ""}>上一页</button>
+          <span class="muted small">第 ${state.openlist.page} 页 · 共 ${state.openlist.total} 项</span>
+          <button class="btn small" type="button" data-action="openlist-next" ${state.openlist.page * state.openlist.perPage >= state.openlist.total ? "disabled" : ""}>下一页</button>
+        </div>` : "";
+    return `<div class="panel">
+      <div class="panel-head">
+        <h2>OpenList</h2>
+        <span class="badge ${status.enabled ? "good" : "muted"}">${status.enabled ? "已连接" : "未启用"}</span>
+        <div class="spacer"></div>
+        <span class="muted small mono">${esc(status.url || "")}</span>
+      </div>
+      <div class="chips openlist-breadcrumb" style="margin-bottom:12px">${openListBreadcrumbs(status)}</div>
+      <div class="toolbar" style="margin-bottom:12px">
+        <div class="searchbox grow"><input id="openlist-search-input" type="search" placeholder="搜索这个网盘中的番剧或视频…" value="${esc(keyword)}" /></div>
+        <button class="btn small" type="button" data-action="openlist-search">搜索</button>
+        ${searching ? '<button class="btn small ghost" type="button" data-action="openlist-search-clear">返回目录</button>' : ""}
+        <button class="btn small" type="button" data-action="openlist-refresh">刷新</button>
+      </div>
+      <div class="panel-head"><h3>${esc(currentLabel)}</h3><span class="muted small">${esc(countText)}</span></div>
+      ${body}
+      ${pagination}
+    </div>`;
+  }
+
+  async function renderOpenListPage(force = false) {
+    setActions(`
+      <button class="btn" data-action="go-subscriptions">← 追番</button>
+      <button class="btn" data-action="openlist-refresh">刷新</button>
+      <button class="btn" data-action="go-openlist-settings">设置</button>
+    `);
+    const status = await ensureOpenListStatus(force);
+    if (state.route !== "openlist") return;
+    if (!status || status.error) {
+      view.innerHTML = emptyState("!", status && status.error ? status.error : "无法读取 OpenList 设置") +
+        `<div style="text-align:center;margin-top:-24px;padding-bottom:40px"><button class="btn primary" data-action="openlist-reload">重试</button></div>`;
+      return;
+    }
+    if (!status.enabled || !status.configured) {
+      view.innerHTML = emptyState("☁", "还没有启用 OpenList。配置地址和 Token 后即可浏览网盘中的番剧。") +
+        `<div style="text-align:center;margin-top:-24px;padding-bottom:40px"><button class="btn primary" data-action="go-openlist-settings">去设置</button></div>`;
+      return;
+    }
+    if (force || !state.openlist.loaded) {
+      view.innerHTML = `<div class="panel"><div class="empty"><span class="spin"></span><div class="muted small" style="margin-top:10px">正在读取 OpenList…</div></div></div>`;
+      await loadOpenListDirectory(state.openlist.path || status.root || "/", force, state.openlist.page, status);
+      return;
+    }
+    view.innerHTML = openListViewHTML(status);
+    bindOpenListSearchInput();
+  }
+
+  function bindOpenListSearchInput() {
+    const input = document.getElementById("openlist-search-input");
+    if (!input) return;
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        searchOpenList();
+      }
+    });
+  }
+
+  async function loadOpenListDirectory(dir, force = false, page = 1, knownStatus = null) {
+    const status = knownStatus || await ensureOpenListStatus();
+    if (!status || !status.enabled) return;
+    const root = String(status.root || "/") || "/";
+    let target = dir || root;
+    if (root !== "/" && target !== root && !String(target).startsWith(root + "/")) target = root;
+    state.openlist.path = target;
+    state.openlist.page = Math.max(1, Number(page) || 1);
+    state.openlist.view = "browse";
+    state.openlist.searchResults = null;
+    state.openlist.searchKeyword = "";
+    state.openlist.loading = true;
+    state.openlist.error = "";
+    if (state.route === "openlist") {
+      view.innerHTML = `<div class="panel"><div class="empty"><span class="spin"></span><div class="muted small" style="margin-top:10px">正在读取 OpenList…</div></div></div>`;
+    }
+    try {
+      const payload = await api(`/api/openlist/list?path=${encodeURIComponent(state.openlist.path)}&page=${state.openlist.page}&per_page=${state.openlist.perPage}${force ? "&refresh=1" : ""}`, { timeout: 25000 });
+      state.openlist.entries = Array.isArray(payload.entries) ? payload.entries : [];
+      state.openlist.total = Number(payload.total) || state.openlist.entries.length;
+      state.openlist.loaded = true;
+    } catch (err) {
+      state.openlist.entries = [];
+      state.openlist.error = err.message || String(err);
+    } finally {
+      state.openlist.loading = false;
+      if (state.route === "openlist") {
+        view.innerHTML = openListViewHTML(status);
+        bindOpenListSearchInput();
+      }
+    }
+  }
+
+  async function searchOpenList() {
+    const input = document.getElementById("openlist-search-input");
+    const keyword = String((input && input.value) || state.openlist.searchKeyword || "").trim();
+    if (!keyword) {
+      toast("请输入要搜索的关键词", "warn");
+      return;
+    }
+    const status = await ensureOpenListStatus();
+    if (!status || !status.enabled) return;
+    state.openlist.view = "search";
+    state.openlist.searchKeyword = keyword;
+    state.openlist.loading = true;
+    state.openlist.error = "";
+    if (state.route === "openlist") {
+      view.innerHTML = openListViewHTML(status);
+      bindOpenListSearchInput();
+    }
+    try {
+      const payload = await api(`/api/openlist/search?keyword=${encodeURIComponent(keyword)}&path=${encodeURIComponent(state.openlist.path || status.root || "/")}`, { timeout: 30000 });
+      state.openlist.searchResults = Array.isArray(payload.entries) ? payload.entries : [];
+    } catch (err) {
+      state.openlist.searchResults = [];
+      state.openlist.error = err.message || String(err);
+    } finally {
+      state.openlist.loading = false;
+      if (state.route === "openlist") {
+        view.innerHTML = openListViewHTML(status);
+        bindOpenListSearchInput();
+      }
+    }
+  }
+
+  function playOpenListFile(filePath, name) {
+    if (!filePath) return;
+    let entries = openListVisibleEntries().filter((entry) => entry.video && entry.path);
+    if (!entries.length) entries = [{ name: name || openListBaseName(filePath), path: filePath, video: true }];
+    let index = entries.findIndex((entry) => entry.path === filePath);
+    if (index < 0) {
+      entries = [{ name: name || openListBaseName(filePath), path: filePath, video: true }, ...entries];
+      index = 0;
+    }
+    const videos = entries.map((entry, position) => ({
+      episode: String(position + 1),
+      number: position + 1,
+      path: openListStreamURL(entry.path),
+      title: entry.name || `第 ${position + 1} 集`,
+    }));
+    const title = name || (entries[index] && entries[index].name) || "OpenList";
+    const context = {
+      kind: "openlist",
+      name: state.openlist.view === "search" ? `OpenList · ${state.openlist.searchKeyword}` : openListBaseName(state.openlist.path),
+      displayName: "OpenList",
+      cover: "",
+      episodes: videos,
+      subjectId: 0,
+      total: videos.length,
+      current: String(index + 1),
+      currentPath: openListStreamURL(filePath),
+      episode: index + 1,
+      noHistory: true,
+    };
+    openPlayer(openListStreamURL(filePath), title, true, context);
+  }
+
+  function openListDetailNames() {
+    const local = (state.detail && state.detail.local) || {};
+    const subject = (state.detail && state.detail.subject) || {};
+    const name = String(
+      (state.detail && state.detail.name)
+      || local.bangumi_name
+      || local.name
+      || subject.name_cn
+      || subject.name
+      || ""
+    ).trim();
+    const seen = new Set();
+    const aliases = [];
+    for (const value of [
+      local.display_name,
+      ...(Array.isArray(local.aliases) ? local.aliases : []),
+      ...(Array.isArray(local.custom_aliases) ? local.custom_aliases : []),
+      subject.name_cn,
+      subject.name,
+    ]) {
+      const alias = String(value || "").trim();
+      if (!alias || alias === name || seen.has(alias)) continue;
+      seen.add(alias);
+      aliases.push(alias);
+    }
+    return { name, aliases };
+  }
+
+  function applyOpenListMatch(payload, detailRef) {
+    if (!payload || !payload.enabled || !payload.player || state.detail !== detailRef) return;
+    const currentLocal = state.detail.local || {};
+    const player = { ...(currentLocal.player || {}) };
+    let added = 0;
+    Object.keys(payload.player).forEach((episode) => {
+      if (!player[episode] || !player[episode].path) {
+        player[episode] = { ...payload.player[episode] };
+        added += 1;
+      }
+    });
+    if (added === 0) return;
+    const openEpisodes = Object.keys(payload.player)
+      .map((value) => Number(value))
+      .filter((value) => Number.isFinite(value) && value > 0)
+      .sort((a, b) => a - b);
+    state.detail.local = {
+      ...currentLocal,
+      player,
+      openlist_episodes: openEpisodes,
+      openlist_matched: true,
+    };
+    if (state.detail.tab === "overview") renderDetail();
+  }
+
+  async function loadOpenListEpisodesForDetail() {
+    if (!state.detail) return null;
+    const { name, aliases } = openListDetailNames();
+    if (!name) return null;
+    const key = `${normalizeWatchName(name)}|${aliases.map(normalizeWatchName).join(",")}`;
+    if (Object.prototype.hasOwnProperty.call(state.openlist.matches, key)) {
+      const cached = state.openlist.matches[key];
+      applyOpenListMatch(cached, state.detail);
+      return cached;
+    }
+    if (state.openlist.matchPromises[key]) return state.openlist.matchPromises[key];
+    const detailRef = state.detail;
+    const query = new URLSearchParams({ name });
+    if (aliases.length) query.set("aliases", aliases.join(","));
+    const promise = api(`/api/openlist/match?${query.toString()}`, { timeout: 15000 }).then((payload) => {
+      state.openlist.matches[key] = payload;
+      applyOpenListMatch(payload, detailRef);
+      return payload;
+    }).catch((err) => ({ enabled: false, error: err.message || String(err) }))
+      .finally(() => { delete state.openlist.matchPromises[key]; });
+    state.openlist.matchPromises[key] = promise;
+    return promise;
+  }
+
+  async function saveOpenListSettings() {
+    const status = state.openlist.status || {};
+    const token = document.getElementById("openlist-token")?.value || "";
+    const password = document.getElementById("openlist-pass")?.value || "";
+    const clearToken = !!document.getElementById("openlist-clear-token")?.checked;
+    const body = {
+      url: (document.getElementById("openlist-url")?.value || "").trim(),
+      username: (document.getElementById("openlist-user")?.value || "").trim(),
+      root: (document.getElementById("openlist-root")?.value || "/").trim() || "/",
+      enabled: !!document.getElementById("openlist-enabled")?.checked,
+      auto_match: !!document.getElementById("openlist-automatch")?.checked,
+    };
+    if (token) body.token = token;
+    else if (clearToken) body.token = "";
+    if (password) body.password = password;
+    if (!body.url && body.enabled) throw new Error("启用 OpenList 前请填写地址");
+    const willHaveToken = !!token || (!!status.token_set && !clearToken);
+    const willHaveLogin = !!body.username && (!!password || !!status.password_set);
+    if (body.enabled && !willHaveToken && !willHaveLogin) {
+      throw new Error("请填写 Token，或填写用户名和密码");
+    }
+    await api("/api/admin/openlist", { method: "PATCH", body, admin: true });
+    state.openlist.statusLoaded = false;
+    state.openlist.loaded = false;
+    state.openlist.path = "/";
+    state.openlist.page = 1;
+    state.openlist.entries = [];
+    state.openlist.matches = {};
+    toast("OpenList 设置已保存", "good");
+    await renderSettings();
+  }
+
+  async function testOpenListConnection() {
+    const result = document.getElementById("openlist-test-result");
+    if (result) result.textContent = "正在测试…";
+    try {
+      const payload = await api("/api/admin/openlist/test", { method: "POST", admin: true, timeout: 20000 });
+      if (result) {
+        result.textContent = payload.ok
+          ? `连接成功 · ${payload.latency_ms || 0} ms · ${payload.entries || 0} 项`
+          : `连接失败：${payload.message || "未知错误"}`;
+      }
+    } catch (err) {
+      if (result) result.textContent = `测试失败：${err.message || String(err)}`;
+    }
+  }
+
   // ---------- settings ----------
   async function renderSettings() {
     setActions("");
@@ -7751,17 +8247,21 @@
       api("/api/admin/kazumi/settings", { admin: true }),
       api("/api/index/index"),
       api("/api/admin/http/settings", { admin: true }),
-    ]).then(([syncRes, webdavRes, kazumiRes, indexRes, mcpRes]) => {
+      api("/api/admin/openlist", { admin: true }),
+    ]).then(([syncRes, webdavRes, kazumiRes, indexRes, mcpRes, openListRes]) => {
       if (state.route !== "settings") return;
       const sync = syncRes.status === "fulfilled" ? syncRes.value : {};
       const webdavStatus = webdavRes.status === "fulfilled" ? webdavRes.value : {};
       const kazumiSettings = kazumiRes.status === "fulfilled" ? kazumiRes.value : { bangumi_mirrors: [], bangumi_mirror: "" };
       const indexPayload = indexRes.status === "fulfilled" ? indexRes.value : {};
       state.mcp = mcpRes.status === "fulfilled" ? mcpRes.value : {};
+      const openListStatus = openListRes.status === "fulfilled" ? openListRes.value : {};
+      state.openlist.status = openListStatus;
+      state.openlist.statusLoaded = openListRes.status === "fulfilled";
       state.version = indexPayload.version || state.version;
       state.mirrors = [...(kazumiSettings.bangumi_mirrors || state.mirrors || [])];
       state.activeMirror = kazumiSettings.bangumi_mirror || state.mirrors[0] || "";
-      view.innerHTML = renderSettingsHTML(sync, webdavStatus, kazumiSettings, { checking: true }, state.mcp);
+      view.innerHTML = renderSettingsHTML(sync, webdavStatus, kazumiSettings, { checking: true }, state.mcp, openListStatus);
       setSettingsSection(state.settingsSection, false);
       renderSettingsFilesSection();
       upgradeRequest.then((upgradeStatus) => {
@@ -7871,6 +8371,7 @@
   const SETTINGS_SECTIONS = [
     { id: "sync", label: "同步与镜像", desc: "Bangumi 追番、WebDAV 与镜像加速", group: "应用", icon: "cloud" },
     { id: "history", label: "历史记录", desc: "继续播放、搜索与清理观看记录", group: "应用", icon: "history" },
+    { id: "openlist", label: "OpenList 网盘", desc: "连接网盘、浏览文件与自动匹配追番", group: "资源", icon: "cloud" },
     { id: "files", label: "Kazumi 文件", desc: "下载任务、媒体与规则管理", group: "资源", icon: "folder" },
     { id: "runtime", label: "运行与更新", desc: "版本升级、MCP 与源码同步", group: "其他", icon: "update" },
     { id: "data", label: "数据与管理", desc: "管理令牌、缓存导出与清理", group: "其他", icon: "storage" },
@@ -7919,7 +8420,7 @@
     }
   }
 
-  function renderSettingsHTML(sync = {}, webdavStatus = {}, kazumiSettings = {}, upgradeStatus = {}, mcpStatus = {}) {
+  function renderSettingsHTML(sync = {}, webdavStatus = {}, kazumiSettings = {}, upgradeStatus = {}, mcpStatus = {}, openListStatus = {}) {
     const active = normalizeSettingsSection(state.settingsSection);
     return `
       <div class="settings-layout">
@@ -8005,6 +8506,36 @@
               </div>
               <p class="muted small settings-history-desc">按最近观看时间展示在线与缓存记录，可继续播放、搜索、删除单条或清空全部。</p>
               <div id="settings-history-body"><div class="loading is-inline"><span class="spin"></span><span>正在加载观看历史…</span></div></div>
+            </section>
+          </section>
+
+          <section class="settings-section" data-settings-section="openlist">
+            <section class="panel" id="settings-openlist">
+              <div class="panel-head">
+                <h2>OpenList 网盘</h2>
+                <span class="badge ${openListStatus.enabled ? "good" : "muted"}">${openListStatus.enabled ? "已启用" : "未启用"}</span>
+                <div class="spacer"></div>
+                <button class="btn small" type="button" data-action="test-openlist" title="使用已保存的设置测试连接">测试已保存连接</button>
+              </div>
+              <p class="muted small">连接 OpenList（兼容 AList）后，可在「网盘」页面浏览目录、搜索并播放视频；开启自动匹配后，追番详情会按番剧名称查找 OpenList 中的剧集。</p>
+              <div class="grid form-grid">
+                <label class="field" style="grid-column:1/-1"><span>OpenList 地址</span><input id="openlist-url" type="text" value="${esc(openListStatus.url || "")}" placeholder="https://openlist.example.com" /></label>
+                <label class="field" style="grid-column:1/-1"><span>Token</span><input id="openlist-token" type="password" autocomplete="off" placeholder="${openListStatus.token_set ? "已设置，留空不修改" : "在 OpenList 后台生成的令牌"}" /></label>
+                <label class="field"><span>用户名（可选）</span><input id="openlist-user" type="text" value="${esc(openListStatus.username || "")}" placeholder="未填 Token 时使用账号密码登录" /></label>
+                <label class="field"><span>密码（可选）</span><input id="openlist-pass" type="password" autocomplete="off" placeholder="${openListStatus.password_set ? "已设置，留空不修改" : "账号密码"}" /></label>
+                <label class="field" style="grid-column:1/-1"><span>浏览根目录</span><input id="openlist-root" type="text" value="${esc(openListStatus.root || "/")}" placeholder="/" /></label>
+              </div>
+              <div class="chips" style="margin-top:12px">
+                <label class="chip"><input id="openlist-enabled" type="checkbox" ${openListStatus.enabled ? "checked" : ""} /> 启用 OpenList</label>
+                <label class="chip"><input id="openlist-automatch" type="checkbox" ${openListStatus.auto_match !== false ? "checked" : ""} /> 自动匹配追番</label>
+                ${openListStatus.token_set ? '<label class="chip"><input id="openlist-clear-token" type="checkbox" /> 清除已保存的 Token</label>' : ""}
+                <span class="muted small" style="align-self:center">Token 优先；留空 Token 时使用用户名 / 密码登录。</span>
+              </div>
+              <div class="dialog-actions" style="justify-content:flex-start;margin-top:14px">
+                <button class="btn primary" type="button" data-action="save-openlist">保存</button>
+                <button class="btn" type="button" data-action="go-openlist-page">打开网盘</button>
+                <span class="muted small" id="openlist-test-result"></span>
+              </div>
             </section>
           </section>
 

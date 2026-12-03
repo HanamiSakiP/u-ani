@@ -349,6 +349,29 @@ The Bangumi collection button in the detail dialog supports switching between **
 
 Management operations require the `[http] admin_token`, which is stored only in the browser's localStorage. The old external frontend can still override the built-in page when `http.serve_static_files = true` and `front_static_path/index.html` exists.
 
+### OpenList playback
+
+uani can read anime files from OpenList (AList compatible) and play them directly:
+
+1. Open **Settings → OpenList** and enter the OpenList URL and token. If you do not have a token, enter a username and password and uani will log in automatically. **Browse root** can limit browsing to one media directory.
+2. Open **OpenList** in the sidebar to browse directories, search for videos and play them. The player supports episode selection, playback speed, fullscreen, picture-in-picture and reloading.
+3. With **Auto-match subscriptions** enabled, opening an anime detail page or clicking **Start watching** searches the OpenList root by title and aliases and adds the matched episodes to the playable list. Kazumi files and already-downloaded local episodes take priority and are never overwritten by OpenList.
+
+Playback is proxied through `/api/openlist/stream`, supports HTTP Range seeking and does not download the video to disk. Password-protected OpenList directories are not supported yet.
+
+```toml
+[openlist]
+url = "https://openlist.example.com"
+token = ""          # Recommended; use either token or username/password
+username = ""
+password = ""
+root = "/"          # Only browse and match below this directory
+enabled = true
+auto_match = true
+```
+
+Related APIs: `GET /api/openlist/status`, `GET /api/openlist/list`, `GET /api/openlist/search`, `GET /api/openlist/match`, `GET /api/openlist/stream`, and the admin endpoints `GET/PATCH /api/admin/openlist`, `POST /api/admin/openlist/test`.
+
 ### WebDAV sync
 
 WebDAV syncs subscription collection status between multiple uani instances using the same `/kazumiSync` directory as Kazumi:
@@ -552,6 +575,15 @@ sync_types = ["wish", "watched", "watching", "on_hold", "dropped"]
 sync_types_version = 2
 sync_enabled = false                 # When true, uani update syncs automatically before running
 last_sync = 0
+
+[openlist]
+url = ""
+token = ""
+username = ""
+password = ""
+root = "/"
+enabled = false
+auto_match = true
 
 [webdav]
 url = ""

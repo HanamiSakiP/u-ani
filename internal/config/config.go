@@ -120,6 +120,18 @@ type WebDAVConfig struct {
 	LastSync         int64  `toml:"last_sync" json:"last_sync"`
 }
 
+// OpenListConfig connects uani to an OpenList (AList compatible) instance so
+// the Web UI can browse its files and play videos directly.
+type OpenListConfig struct {
+	URL       string `toml:"url" json:"url"`
+	Token     string `toml:"token" json:"token"`
+	Username  string `toml:"username" json:"username"`
+	Password  string `toml:"password" json:"password"`
+	Root      string `toml:"root" json:"root"`
+	Enabled   bool   `toml:"enabled" json:"enabled"`
+	AutoMatch bool   `toml:"auto_match" json:"auto_match"`
+}
+
 type Config struct {
 	DataSource       Source `toml:"data_source" json:"data_source"`
 	DownloadDelegate string `toml:"download_delegate" json:"download_delegate"`
@@ -143,12 +155,13 @@ type Config struct {
 	MikanUsername string `toml:"mikan_username" json:"mikan_username"`
 	MikanPassword string `toml:"mikan_password" json:"mikan_password"`
 
-	HTTP    HTTPConfig    `toml:"http" json:"http"`
-	Player  PlayerConfig  `toml:"player" json:"player"`
-	Kazumi  KazumiConfig  `toml:"kazumi" json:"kazumi"`
-	Bangumi BangumiConfig `toml:"bangumi" json:"bangumi"`
-	WebDAV  WebDAVConfig  `toml:"webdav" json:"webdav"`
-	Lang    string        `toml:"lang" json:"lang"`
+	HTTP     HTTPConfig     `toml:"http" json:"http"`
+	Player   PlayerConfig   `toml:"player" json:"player"`
+	Kazumi   KazumiConfig   `toml:"kazumi" json:"kazumi"`
+	Bangumi  BangumiConfig  `toml:"bangumi" json:"bangumi"`
+	WebDAV   WebDAVConfig   `toml:"webdav" json:"webdav"`
+	OpenList OpenListConfig `toml:"openlist" json:"openlist"`
+	Lang     string         `toml:"lang" json:"lang"`
 
 	Aria2        Aria2Config        `toml:"aria2" json:"aria2"`
 	Transmission TransmissionConfig `toml:"transmission" json:"transmission"`
@@ -296,6 +309,15 @@ func defaultConfig() Config {
 			SyncCollectibles: envBool("UANI_WEBDAV_SYNC_COLLECTIBLES", true),
 			SyncHistory:      envBool("UANI_WEBDAV_SYNC_HISTORY", true),
 			SyncDirection:    env("UANI_WEBDAV_SYNC_DIRECTION", "download"),
+		},
+		OpenList: OpenListConfig{
+			URL:       env("UANI_OPENLIST_URL", ""),
+			Token:     env("UANI_OPENLIST_TOKEN", ""),
+			Username:  env("UANI_OPENLIST_USERNAME", ""),
+			Password:  env("UANI_OPENLIST_PASSWORD", ""),
+			Root:      env("UANI_OPENLIST_ROOT", "/"),
+			Enabled:   envBool("UANI_OPENLIST_ENABLED", false),
+			AutoMatch: envBool("UANI_OPENLIST_AUTO_MATCH", true),
 		},
 		Lang: env("UANI_LANG", "zh_cn"),
 		Aria2: Aria2Config{
@@ -529,6 +551,15 @@ func Validate(c *Config) error {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("webdav.url must be an HTTP or HTTPS URL")
 		}
+	}
+	if value := strings.TrimSpace(c.OpenList.URL); value != "" {
+		u, err := url.Parse(value)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("openlist.url must be an HTTP or HTTPS URL")
+		}
+	}
+	if c.OpenList.Enabled && strings.TrimSpace(c.OpenList.URL) == "" {
+		return fmt.Errorf("openlist.url is required when openlist.enabled is true")
 	}
 	if !validAcceleration(c.Kazumi.BangumiAcceleration, "direct", "ech", "mirror") {
 		return fmt.Errorf("kazumi.bangumi_acceleration should be one of direct, ech, mirror")

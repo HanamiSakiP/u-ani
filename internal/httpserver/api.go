@@ -454,6 +454,8 @@ func apiRouter(w http.ResponseWriter, r *http.Request) {
 		apiDanmakuRouter(w, r, "")
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "danmaku/"):
 		apiDanmakuRouter(w, r, strings.TrimPrefix(path, "danmaku/"))
+	case path == "openlist" || strings.HasPrefix(path, "openlist/"):
+		apiOpenListRouter(w, r, strings.TrimPrefix(strings.TrimPrefix(path, "openlist"), "/"))
 	case strings.HasPrefix(path, "admin/"):
 		adminRouter(w, r, strings.TrimPrefix(path, "admin/"))
 	default:
@@ -807,6 +809,8 @@ func adminRouter(w http.ResponseWriter, r *http.Request, path string) {
 		adminBangumiRouter(w, r, strings.TrimPrefix(path, "bangumi/"))
 	case strings.HasPrefix(path, "webdav"):
 		adminWebDAVRouter(w, r, strings.TrimPrefix(strings.TrimPrefix(path, "webdav"), "/"))
+	case path == "openlist" || strings.HasPrefix(path, "openlist/"):
+		adminOpenListRouter(w, r, strings.TrimPrefix(strings.TrimPrefix(path, "openlist"), "/"))
 	case strings.HasPrefix(path, "kazumi/"):
 		adminKazumiRouter(w, r, strings.TrimPrefix(path, "kazumi/"))
 	default:

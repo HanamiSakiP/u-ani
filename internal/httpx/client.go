@@ -12,8 +12,10 @@ import (
 )
 
 var (
-	once   sync.Once
-	client *http.Client
+	once         sync.Once
+	client       *http.Client
+	streamOnce   sync.Once
+	streamClient *http.Client
 )
 
 // NewTransport builds an HTTP transport honoring the configured proxy. The
@@ -46,4 +48,14 @@ func Client() *http.Client {
 		client = &http.Client{Timeout: 120 * time.Second, Transport: NewTransport(), Jar: jar}
 	})
 	return client
+}
+
+// StreamClient returns a shared HTTP client without an overall timeout. It is
+// intended for proxying media streams, where a single response can stay open
+// for much longer than a normal API request.
+func StreamClient() *http.Client {
+	streamOnce.Do(func() {
+		streamClient = &http.Client{Transport: NewTransport()}
+	})
+	return streamClient
 }

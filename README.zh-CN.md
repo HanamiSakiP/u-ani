@@ -349,6 +349,29 @@ Web 页面只把 `save_path` 或 Kazumi 文件目录内的媒体文件交给播�
 
 管理操作需要输入 `[http] admin_token`，令牌仅保存在浏览器 localStorage。旧的外部前端仍可通过 `http.serve_static_files = true` 且 `front_static_path/index.html` 存在时覆盖内置页面。
 
+### OpenList 网盘播放
+
+uani 可以连接 OpenList（兼容 AList）读取网盘中的番剧文件并直接播放：
+
+1. 在「设置 → OpenList 网盘」填写 OpenList 地址和 Token；没有 Token 时可填写用户名 / 密码，由 uani 自动登录。`浏览根目录` 可以限制到某个媒体目录。
+2. 打开侧边栏「网盘」即可浏览目录、搜索视频并播放；播放器支持选集、倍速、全屏、画中画与重新加载。
+3. 开启「自动匹配追番」后，打开追番详情或点击「开始观看」时，uani 会按番剧名 / 别名在 OpenList 根目录下搜索视频，并把匹配到的剧集加入可播放列表。Kazumi 文件与本地已下载剧集优先，不会被 OpenList 覆盖。
+
+播放通过 `/api/openlist/stream` 代理，支持 HTTP Range 拖动进度，视频不会下载到本地。受密码保护的 OpenList 目录暂不支持。
+
+```toml
+[openlist]
+url = "https://openlist.example.com"
+token = ""          # 推荐；与用户名 / 密码二选一
+username = ""
+password = ""
+root = "/"          # 只浏览和匹配这个目录
+enabled = true
+auto_match = true
+```
+
+相关 API：`GET /api/openlist/status`、`GET /api/openlist/list`、`GET /api/openlist/search`、`GET /api/openlist/match`、`GET /api/openlist/stream`，以及管理接口 `GET/PATCH /api/admin/openlist`、`POST /api/admin/openlist/test`。
+
 ### WebDAV 同步
 
 WebDAV 用于在多个 uani 实例之间同步追番收藏状态，使用与 Kazumi 相同的 `/kazumiSync` 目录：
@@ -553,6 +576,15 @@ sync_types = ["wish", "watched", "watching", "on_hold", "dropped"]
 sync_types_version = 2
 sync_enabled = false                 # 为 true 时 uani update 前自动同步
 last_sync = 0
+
+[openlist]
+url = ""
+token = ""
+username = ""
+password = ""
+root = "/"
+enabled = false
+auto_match = true
 
 [webdav]
 url = ""
