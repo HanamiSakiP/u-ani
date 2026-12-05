@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/HanamiSakiP/u-ani/internal/controllers"
 	"github.com/HanamiSakiP/u-ani/internal/danmaku"
 )
 
@@ -31,6 +32,21 @@ func handleDanmakuAuto(w http.ResponseWriter, r *http.Request) {
 	if bangumiID <= 0 || episode <= 0 {
 		writeError(w, http.StatusBadRequest, "bangumiId and episode are required")
 		return
+	}
+	// Downloaded episodes can carry a Kazumi-style danmaku cache next to the
+	// video. Use it before the network so local playback keeps working offline;
+	// the player passes refresh=1 when the user explicitly reloads danmaku.
+	if r.URL.Query().Get("refresh") != "1" {
+		if items, animeID, ok := readCachedDanmaku(r.URL.Query().Get("path"), episode); ok {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"bangumiId":       bangumiID,
+				"episode":         episode,
+				"dandanBangumiId": animeID,
+				"cached":          true,
+				"items":           items,
+			})
+			return
+		}
 	}
 	client := danmaku.NewFromConfig()
 	items, dandanID, err := client.CommentsByBangumiEpisode(r.Context(), bangumiID, episode)
@@ -73,6 +89,17 @@ func handleDanmakuAuto(w http.ResponseWriter, r *http.Request) {
 		payload["reason"] = "dandan_bangumi_not_found"
 	}
 	writeJSON(w, http.StatusOK, payload)
+}
+
+// readCachedDanmaku loads <episode>.danmaku.json next to a Kazumi video. It
+// rejects paths outside the managed download directory through KazumiFileAbs.
+func readCachedDanmaku(rawPath string, episode int) ([]danmaku.Entry, int64, bool) {
+	path := strings.TrimSpace(rawPath)
+	if path == "" {
+		return nil, 0, false
+	}
+	items, animeID, _, ok := controllers.ReadKazumiDanmakuCache(path, episode)
+	return items, animeID, ok
 }
 
 func handleDanmakuSearch(w http.ResponseWriter, r *http.Request) {

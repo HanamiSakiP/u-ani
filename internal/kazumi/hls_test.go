@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDownloadHLSSegments(t *testing.T) {
@@ -39,6 +40,45 @@ func TestDownloadHLSSegments(t *testing.T) {
 	}
 	if string(data) != "AAABBB" || !strings.HasSuffix(out, ".ts") {
 		t.Fatalf("unexpected HLS output %s: %q", out, data)
+	}
+}
+
+func TestDownloadHLSConcurrentSegmentsKeepOrder(t *testing.T) {
+	segments := []string{"A", "B", "C", "D", "E"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/media.m3u8" {
+			var body strings.Builder
+			body.WriteString("#EXTM3U\n#EXT-X-TARGETDURATION:1\n")
+			for index := range segments {
+				fmt.Fprintf(&body, "#EXTINF:1,\nseg%d.ts\n", index)
+			}
+			body.WriteString("#EXT-X-ENDLIST\n")
+			fmt.Fprint(w, body.String())
+			return
+		}
+		for index, value := range segments {
+			if r.URL.Path == fmt.Sprintf("/seg%d.ts", index) {
+				// Finish later segments first so the concatenation order is
+				// decided by the playlist rather than completion order.
+				time.Sleep(time.Duration(len(segments)-index) * 10 * time.Millisecond)
+				fmt.Fprint(w, value)
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	out, err := DownloadHLS(context.Background(), server.URL+"/media.m3u8", t.TempDir()+"/1", nil, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != strings.Join(segments, "") {
+		t.Fatalf("unexpected concurrent HLS output: %q", data)
 	}
 }
 

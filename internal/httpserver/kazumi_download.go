@@ -91,6 +91,45 @@ func adminKazumiFiles(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"files": files, "root": controllers.KazumiFilesDir()})
 }
 
+type kazumiDanmakuCacheRequest struct {
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	BangumiID int    `json:"bangumi_id"`
+	Episode   int    `json:"episode"`
+}
+
+func adminKazumiCacheDanmaku(w http.ResponseWriter, r *http.Request) {
+	var body kazumiDanmakuCacheRequest
+	if err := decodeBody(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(body.Path) == "" {
+		writeError(w, http.StatusBadRequest, "path is required")
+		return
+	}
+	info, err := controllers.CacheKazumiDanmakuForFile(body.Path, body.BangumiID, body.Episode, body.Name)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func adminKazumiDeleteDanmakuCache(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimSpace(r.URL.Query().Get("path"))
+	if path == "" {
+		writeError(w, http.StatusBadRequest, "path is required")
+		return
+	}
+	episode, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("episode")))
+	if err := controllers.DeleteKazumiDanmakuCache(path, episode); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
 func adminKazumiDeleteFile(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
 	if err := controllers.DeleteKazumiFile(path); err != nil {

@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/HanamiSakiP/u-ani/internal/config"
 	"github.com/HanamiSakiP/u-ani/internal/kazumi"
 	"github.com/HanamiSakiP/u-ani/internal/logger"
 )
@@ -81,6 +82,10 @@ func adminKazumiRouter(w http.ResponseWriter, r *http.Request, path string) {
 		adminKazumiFiles(w, r)
 	case r.Method == http.MethodDelete && path == "files":
 		adminKazumiDeleteFile(w, r)
+	case r.Method == http.MethodPost && path == "danmaku/cache":
+		adminKazumiCacheDanmaku(w, r)
+	case r.Method == http.MethodDelete && path == "danmaku/cache":
+		adminKazumiDeleteDanmakuCache(w, r)
 	case (r.Method == http.MethodGet || r.Method == http.MethodPatch || r.Method == http.MethodPost || r.Method == http.MethodPut) && path == "settings":
 		adminKazumiSettings(w, r)
 	default:
@@ -206,12 +211,15 @@ func adminKazumiRemove(w http.ResponseWriter, r *http.Request, name string) {
 }
 
 type kazumiSettingsPatch struct {
-	RuleRepository      *string   `json:"rule_repository"`
-	BangumiAcceleration *string   `json:"bangumi_acceleration"`
-	BangumiMirror       *string   `json:"bangumi_mirror"`
-	BangumiMirrors      *[]string `json:"bangumi_mirrors"`
-	RulesMirror         *string   `json:"rules_mirror"`
-	ImageAcceleration   *string   `json:"image_acceleration"`
+	RuleRepository           *string   `json:"rule_repository"`
+	BangumiAcceleration      *string   `json:"bangumi_acceleration"`
+	BangumiMirror            *string   `json:"bangumi_mirror"`
+	BangumiMirrors           *[]string `json:"bangumi_mirrors"`
+	RulesMirror              *string   `json:"rules_mirror"`
+	ImageAcceleration        *string   `json:"image_acceleration"`
+	DownloadParallelEpisodes *int      `json:"download_parallel_episodes"`
+	DownloadParallelSegments *int      `json:"download_parallel_segments"`
+	DownloadDanmaku          *bool     `json:"download_danmaku"`
 }
 
 func adminKazumiSettings(w http.ResponseWriter, r *http.Request) {
@@ -242,7 +250,28 @@ func adminKazumiSettings(w http.ResponseWriter, r *http.Request) {
 		if body.ImageAcceleration != nil {
 			settings.ImageAcceleration = *body.ImageAcceleration
 		}
+		download := config.Cfg.KazumiDownload
+		if body.DownloadParallelEpisodes != nil {
+			if value := *body.DownloadParallelEpisodes; value < 1 || value > 5 {
+				writeError(w, http.StatusBadRequest, "download_parallel_episodes should be between 1 and 5")
+				return
+			}
+			download.ParallelEpisodes = *body.DownloadParallelEpisodes
+		}
+		if body.DownloadParallelSegments != nil {
+			if value := *body.DownloadParallelSegments; value < 1 || value > 10 {
+				writeError(w, http.StatusBadRequest, "download_parallel_segments should be between 1 and 10")
+				return
+			}
+			download.ParallelSegments = *body.DownloadParallelSegments
+		}
+		if body.DownloadDanmaku != nil {
+			download.DownloadDanmaku = *body.DownloadDanmaku
+		}
+		previousDownload := config.Cfg.KazumiDownload
+		config.Cfg.KazumiDownload = download
 		if err := kazumi.SaveSettings(settings); err != nil {
+			config.Cfg.KazumiDownload = previousDownload
 			writeKazumiError(w, err)
 			return
 		}
@@ -262,6 +291,13 @@ func kazumiSettingsResponse(settings kazumi.Settings) map[string]any {
 		"bangumi_modes":        kazumi.BangumiModes(),
 		"rules_modes":          kazumi.RulesModes(),
 		"image_modes":          kazumi.ImageModes(),
+		// Download settings are stored separately from KazumiConfig so that
+		// saving network settings never resets the queue/fragment limits.
+		"download_parallel_episodes":       config.Cfg.KazumiDownload.EffectiveParallelEpisodes(),
+		"download_parallel_segments":       config.Cfg.KazumiDownload.EffectiveParallelSegments(),
+		"download_danmaku":                 config.Cfg.KazumiDownload.DownloadDanmaku,
+		"download_parallel_episodes_range": []int{1, 5},
+		"download_parallel_segments_range": []int{1, 10},
 	}
 }
 

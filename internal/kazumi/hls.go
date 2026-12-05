@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HanamiSakiP/u-ani/internal/httpx"
@@ -22,8 +24,10 @@ import (
 
 // DownloadHLS downloads an HLS playlist (including AES-128 encrypted
 // segments) to outputBase. It returns the final file path. The extension is
-// .mp4 for fMP4 playlists and .ts otherwise.
-func DownloadHLS(ctx context.Context, playlistURL, outputBase string, headers map[string]string) (string, error) {
+// .mp4 for fMP4 playlists and .ts otherwise. The optional concurrency value
+// controls how many fragments are fetched at once, matching the "分片并发数"
+// download setting; omitted or non-positive values download sequentially.
+func DownloadHLS(ctx context.Context, playlistURL, outputBase string, headers map[string]string, concurrency ...int) (string, error) {
 	playlist, err := loadHLSPlaylist(ctx, playlistURL, headers)
 	if err != nil {
 		return "", err
@@ -33,55 +37,138 @@ func DownloadHLS(ctx context.Context, playlistURL, outputBase string, headers ma
 		ext = ".mp4"
 	}
 	output := outputBase + ext
-	file, err := os.Create(output)
-	if err != nil {
+
+	workers := 1
+	if len(concurrency) > 0 {
+		workers = concurrency[0]
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(playlist.segments) {
+		workers = len(playlist.segments)
+	}
+
+	var mapData []byte
+	if playlist.mapURL != "" {
+		mapData, err = fetchHLSBytes(ctx, playlist.mapURL, headers)
+		if err != nil {
+			return "", err
+		}
+	}
+	var key []byte
+	if playlist.key != nil {
+		key, err = fetchHLSBytes(ctx, playlist.key.uri, headers)
+		if err != nil {
+			return "", fmt.Errorf("fetch HLS key: %w", err)
+		}
+	}
+
+	parts := make([]string, len(playlist.segments))
+	if err := downloadHLSSegments(ctx, outputBase, playlist, headers, key, workers, parts); err != nil {
+		cleanupHLSParts(parts)
 		return "", err
 	}
-	defer file.Close()
 
-	if playlist.mapURL != "" {
-		data, err := fetchHLSBytes(ctx, playlist.mapURL, headers)
-		if err != nil {
-			return "", err
-		}
-		if _, err := file.Write(data); err != nil {
-			return "", err
+	file, err := os.Create(output)
+	if err != nil {
+		cleanupHLSParts(parts)
+		return "", err
+	}
+	fail := func(err error) (string, error) {
+		_ = file.Close()
+		_ = os.Remove(output)
+		cleanupHLSParts(parts)
+		return "", err
+	}
+	if len(mapData) > 0 {
+		if _, err := file.Write(mapData); err != nil {
+			return fail(err)
 		}
 	}
-
-	keyCache := map[string][]byte{}
-	for index, segment := range playlist.segments {
-		if err := ctx.Err(); err != nil {
-			return "", err
+	for _, part := range parts {
+		if part == "" {
+			return fail(fmt.Errorf("HLS segment download was incomplete"))
 		}
-		data, err := fetchHLSBytes(ctx, segment, headers)
+		source, err := os.Open(part)
 		if err != nil {
-			return "", fmt.Errorf("segment %d: %w", index+1, err)
+			return fail(err)
 		}
-		if playlist.key != nil {
-			key := keyCache[playlist.key.uri]
-			if key == nil {
-				key, err = fetchHLSBytes(ctx, playlist.key.uri, headers)
-				if err != nil {
-					return "", fmt.Errorf("fetch HLS key: %w", err)
-				}
-				keyCache[playlist.key.uri] = key
-			}
-			iv := playlist.key.iv
-			if len(iv) == 0 {
-				iv = make([]byte, 16)
-				binary.BigEndian.PutUint64(iv[8:], uint64(index))
-			}
-			data, err = decryptHLS(data, key, iv)
-			if err != nil {
-				return "", fmt.Errorf("decrypt segment %d: %w", index+1, err)
-			}
-		}
-		if _, err := file.Write(data); err != nil {
-			return "", err
+		_, copyErr := io.Copy(file, source)
+		_ = source.Close()
+		if copyErr != nil {
+			return fail(copyErr)
 		}
 	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(output)
+		cleanupHLSParts(parts)
+		return "", err
+	}
+	cleanupHLSParts(parts)
 	return output, nil
+}
+
+func downloadHLSSegments(ctx context.Context, outputBase string, playlist *hlsPlaylist, headers map[string]string, key []byte, workers int, parts []string) error {
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var next int64 = -1
+	var firstErr error
+	var errOnce sync.Once
+	var wg sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if workCtx.Err() != nil {
+					return
+				}
+				index := int(atomic.AddInt64(&next, 1))
+				if index >= len(playlist.segments) {
+					return
+				}
+				data, err := fetchHLSBytes(workCtx, playlist.segments[index], headers)
+				if err == nil && playlist.key != nil {
+					iv := playlist.key.iv
+					if len(iv) == 0 {
+						iv = make([]byte, 16)
+						binary.BigEndian.PutUint64(iv[8:], uint64(index))
+					}
+					data, err = decryptHLS(data, key, iv)
+				}
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("segment %d: %w", index+1, err)
+						cancel()
+					})
+					return
+				}
+				part := fmt.Sprintf("%s.hls-%06d", outputBase, index)
+				if err := os.WriteFile(part, data, 0o644); err != nil {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("segment %d: %w", index+1, err)
+						cancel()
+					})
+					return
+				}
+				parts[index] = part
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return workCtx.Err()
+}
+
+func cleanupHLSParts(parts []string) {
+	for _, part := range parts {
+		if part != "" {
+			_ = os.Remove(part)
+		}
+	}
 }
 
 type hlsKey struct {

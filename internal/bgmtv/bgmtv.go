@@ -812,13 +812,29 @@ func UpdateCollectionContext(ctx context.Context, subjectID int, token string, c
 	if subjectID <= 0 {
 		return fmt.Errorf("invalid Bangumi subject id %d", subjectID)
 	}
+	return UpdateCollectionTargetContext(ctx, CollectionTarget(subjectID), token, collectionType)
+}
+
+// CollectionTarget returns the write endpoint for a subject collection. It is
+// exported so callers can resolve mirrors and acceleration settings on the
+// request goroutine before handing the write to a background worker.
+func CollectionTarget(subjectID int) string {
+	return fmt.Sprintf("%s/v0/users/-/collections/%d", authAPIBase(), subjectID)
+}
+
+// UpdateCollectionTargetContext writes a collection type to an already
+// resolved target URL. It performs no global config lookup, which keeps
+// background sync workers safe from configuration changes and tests.
+func UpdateCollectionTargetContext(ctx context.Context, target, token string, collectionType int) error {
 	if collectionType < CollectionWish || collectionType > CollectionDropped {
 		return fmt.Errorf("invalid Bangumi collection type %d", collectionType)
 	}
 	if strings.TrimSpace(token) == "" {
 		return fmt.Errorf("Bangumi Access Token should not be empty")
 	}
-	target := fmt.Sprintf("%s/v0/users/-/collections/%d", authAPIBase(), subjectID)
+	if strings.TrimSpace(target) == "" {
+		return fmt.Errorf("Bangumi collection target should not be empty")
+	}
 	return postJSONAuthContext(ctx, target, token, map[string]any{"type": collectionType})
 }
 

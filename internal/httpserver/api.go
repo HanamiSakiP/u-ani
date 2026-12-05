@@ -38,6 +38,16 @@ func localCoverPath(s string) string {
 	if s == "" {
 		return ""
 	}
+	// Older subscriptions created from cached 时间表/推荐 detail pages stored
+	// the localized /covers/... path directly. Accept that form too so their
+	// cover keeps showing without re-adding the subscription.
+	if strings.HasPrefix(s, coverURL+"/") {
+		key := strings.TrimPrefix(s, coverURL+"/")
+		if _, file := utils.ConvertCoverURLToPath(key); utils.IsImage(file) {
+			return s
+		}
+		return ""
+	}
 	if _, file := utils.ConvertCoverURLToPath(s); utils.IsImage(file) {
 		return coverURL + "/" + utils.NormalizePath(s)
 	}
@@ -673,6 +683,12 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 	for day, items := range weekly {
 		list := make([]map[string]any, 0, len(items))
 		for _, item := range items {
+			// The broadcast calendar is the user's own current-season schedule,
+			// so only actively followed bangumi belong here. Timetable-only
+			// entries and soft-deleted subscriptions (status 0) are omitted.
+			if item.FollowedStatus == nil || *item.FollowedStatus == db.FollowedStatusDeleted {
+				continue
+			}
 			subs, _ := db.Conn.GetSubtitlesByIDs(item.SubtitleGroup)
 			subtitleNames := make([]string, 0, len(subs))
 			for _, sub := range subs {
@@ -686,34 +702,31 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 				"status":         nullableInt(item.FollowedStatus),
 				"episode":        nullableInt(item.Episode),
 				"subtitle_group": subtitleNames,
+				"followed":       false,
 			}
 			meta := itemMetaForName(item.Name)
 			kazumiEpisodes, _ := kazumiDownloadInfoForMeta(meta)
 			applyDownloadedInfo(entry, meta.subjectID, meta.names...)
-			if item.FollowedStatus != nil {
-				if followed, err := db.Conn.GetFollowed(item.Name); err == nil {
-					installedSet := map[int]bool{}
-					for ep := range followed.Episodes {
-						installedSet[ep] = true
-					}
-					for _, ep := range kazumiEpisodes {
-						installedSet[ep] = true
-					}
-					installed := make([]int, 0, len(installedSet))
-					for ep := range installedSet {
-						installed = append(installed, ep)
-					}
-					sort.Ints(installed)
-					entry["followed"] = true
-					entry["installed_episodes"] = installed
-					entry["installed_count"] = len(installed)
-					entry["bangumi_name"] = item.Name
-					entry["season"] = followed.Season
-					entry["episode_offset"] = followed.EpisodeOffset
-					entry["display_name"] = followed.DisplayName
+			if followed, err := db.Conn.GetFollowedNotDeleted(item.Name); err == nil {
+				installedSet := map[int]bool{}
+				for ep := range followed.Episodes {
+					installedSet[ep] = true
 				}
-			} else {
-				entry["followed"] = false
+				for _, ep := range kazumiEpisodes {
+					installedSet[ep] = true
+				}
+				installed := make([]int, 0, len(installedSet))
+				for ep := range installedSet {
+					installed = append(installed, ep)
+				}
+				sort.Ints(installed)
+				entry["followed"] = true
+				entry["installed_episodes"] = installed
+				entry["installed_count"] = len(installed)
+				entry["bangumi_name"] = item.Name
+				entry["season"] = followed.Season
+				entry["episode_offset"] = followed.EpisodeOffset
+				entry["display_name"] = followed.DisplayName
 			}
 			list = append(list, entry)
 		}
@@ -805,6 +818,8 @@ func adminRouter(w http.ResponseWriter, r *http.Request, path string) {
 		adminHTTPSettings(w, r)
 	case r.Method == http.MethodPatch && path == "http/settings":
 		adminPatchHTTPSettings(w, r)
+	case path == "sync/follows":
+		adminFollowSyncSettings(w, r)
 	case strings.HasPrefix(path, "bangumi/"):
 		adminBangumiRouter(w, r, strings.TrimPrefix(path, "bangumi/"))
 	case strings.HasPrefix(path, "webdav"):

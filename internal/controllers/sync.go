@@ -60,6 +60,40 @@ type SyncSummary struct {
 	LastSync int64      `json:"last_sync"`
 }
 
+// FollowSyncSettings is the public view of the 追番 sync source selection.
+type FollowSyncSettings struct {
+	Source string `json:"source"`
+}
+
+// FollowSyncStatus returns the configured sync backend(s). "both" syncs
+// WebDAV collectibles and imports Bangumi collections in one action.
+func FollowSyncStatus() FollowSyncSettings {
+	return FollowSyncSettings{Source: config.Cfg.Sync.EffectiveFollowSource()}
+}
+
+// ConfigureFollowSyncSource validates and persists the 追番 sync source.
+func ConfigureFollowSyncSource(source string) error {
+	normalized, err := config.NormalizeFollowSyncSource(source)
+	if err != nil {
+		return err
+	}
+	previous := config.Cfg.Sync
+	config.Cfg.Sync.FollowSource = normalized
+	if err := saveBangumiConfig(); err != nil {
+		config.Cfg.Sync = previous
+		return err
+	}
+	return nil
+}
+
+// followSyncIncludes reports whether a sync source includes the backend.
+func followSyncIncludes(source, backend string) bool {
+	if source == config.FollowSyncBoth {
+		return true
+	}
+	return source == backend
+}
+
 // BangumiSyncStatus reads the current sync settings.
 func BangumiSyncStatus() BangumiSyncSettings {
 	types := config.Cfg.Bangumi.SyncTypes
@@ -326,6 +360,12 @@ func saveBangumiConfig() error {
 // RunConfiguredBangumiSync is called before update when automatic sync is
 // enabled. It never aborts an update; failures are logged.
 func RunConfiguredBangumiSync() {
+	// The user can choose WebDAV only, Bangumi only, or both in the 追番 sync
+	// menu. Automatic update follows the same selection so a WebDAV-only setup
+	// does not unexpectedly import Bangumi collections.
+	if !followSyncIncludes(config.Cfg.Sync.EffectiveFollowSource(), config.FollowSyncBangumi) {
+		return
+	}
 	if !config.Cfg.Bangumi.SyncEnabled {
 		return
 	}

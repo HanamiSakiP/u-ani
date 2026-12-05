@@ -38,6 +38,8 @@
     subscriptionSort: ["recent", "title", "episode", "downloaded"].includes(localStorage.getItem("uani_collect_sort") || "")
       ? localStorage.getItem("uani_collect_sort")
       : "recent",
+    followSyncSource: "both",
+    followSyncLoaded: false,
     mirrors: [],
     activeMirror: "",
     mcp: {},
@@ -96,7 +98,7 @@
     },
     detail: { subjectId: 0, subject: null, local: null, name: "", tab: "overview", sections: {}, history: { items: [], loading: false, error: "" }, collectionType: 0, collectionLoaded: false, navItems: [], navIndex: -1 },
     watch: { name: "", loading: false, sources: [], selected: null, roads: [], error: "" },
-    history: { items: [], loading: false, filter: "all", query: "", loaded: false, error: "" },
+    history: { items: [], loading: false, filter: "all", query: "", loaded: false, error: "", manage: false },
     player: null,
     playerContext: null,
     danmakuLayer: null,
@@ -487,6 +489,10 @@
   }
 
   const HISTORY_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6a7 7 0 1 1 2.05 4.95l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></svg>';
+
+  const MANAGE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a.996.996 0 0 0 0-1.41l-2.34-2.34a.996.996 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>';
+
+  const DELETE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>';
 
   const OPENLIST_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 6 20h13a5 5 0 0 0 .35-9.96zM19 18H6a4 4 0 0 1-.33-7.98l1.06-.09.5-.93A5.5 5.5 0 0 1 12 6a5.49 5.49 0 0 1 5.36 4.28l.24 1.17 1.19.08A3 3 0 0 1 19 18z"/></svg>';
 
@@ -925,7 +931,7 @@
         renderWatch();
         break;
       case "add-kazumi-subject":
-        await addKazumiSubject(target.dataset.id);
+        await addKazumiSubject(target.dataset.id, target);
         break;
       case "timeline-day":
         state.timeline.day = target.dataset.day || "";
@@ -1036,6 +1042,8 @@
         const context = { ...(state.playerContext || {}), current: formatEpisodeNumber(target.dataset.episode || ""), currentPath: target.dataset.path || "" };
         const entry = (context.episodes || []).find((item) => String(item.path) === String(context.currentPath));
         context.episode = Number(target.dataset.episode) || (entry && entry.number) || 0;
+        context.danmakuCached = !!(entry && entry.danmaku_cached);
+        context.danmakuCount = Number(entry && entry.danmaku_count) || 0;
         openPlayer(target.dataset.path, target.dataset.title, false, context);
         break;
       }
@@ -1060,6 +1068,9 @@
         break;
       case "kazumi-save-settings":
         await saveKazumiSettings();
+        break;
+      case "kazumi-save-download-settings":
+        await saveKazumiDownloadSettings();
         break;
       case "files-tab":
         state.files.tab = target.dataset.tab;
@@ -1095,6 +1106,11 @@
         break;
       case "history-refresh":
         await loadHistory("");
+        break;
+      case "history-manage":
+        state.history.manage = !state.history.manage;
+        updateHistoryManageUI();
+        renderHistoryBody();
         break;
       case "history-clear":
         await clearHistory();
@@ -1184,6 +1200,12 @@
       case "delete-file":
         await deleteFile(target.dataset.path);
         break;
+      case "cache-file-danmaku":
+        await cacheFileDanmaku(target.dataset.path, target.dataset.name, Number(target.dataset.episode) || 0, Number(target.dataset.subject) || 0);
+        break;
+      case "danmaku-cache":
+        await cacheCurrentDanmaku();
+        break;
       case "save-rule-file":
         await saveRuleFile();
         break;
@@ -1269,6 +1291,7 @@
 
   async function renderRoute(force = false) {
     state.route = currentRoute();
+    if (state.route !== "settings") state.history.manage = false;
     const route = routes[state.route];
     titleEl.textContent = route.title;
     subtitleEl.textContent = route.subtitle;
@@ -1317,10 +1340,61 @@
     ["downloaded", "已缓存集数"],
   ];
 
+  function followSyncSourceLabel(source) {
+    return source === "webdav" ? "WebDAV" : source === "bangumi" ? "Bangumi" : "WebDAV + Bangumi";
+  }
+
+  function followSyncSourceIncludes(source, backend) {
+    return source === "both" || source === backend;
+  }
+
+  // Load the saved 追番 sync backend once per page session. The select stays
+  // usable with the default "both" if the admin token is missing or the API is
+  // unavailable.
+  async function ensureFollowSyncSource() {
+    if (state.followSyncLoaded || !state.token) return;
+    state.followSyncLoaded = true;
+    try {
+      const payload = await api("/api/admin/sync/follows", { admin: true, timeout: 8000 });
+      if (payload && ["both", "webdav", "bangumi"].includes(payload.source)) state.followSyncSource = payload.source;
+    } catch (_) {
+      // Keep the default source and do not retry on every background refresh;
+      // the user can still pick a source from the select.
+    }
+  }
+
+  function bindFollowSyncSource() {
+    const select = document.getElementById("follow-sync-source");
+    if (!select) return;
+    select.value = state.followSyncSource;
+    select.addEventListener("change", async () => {
+      const source = select.value;
+      const previous = state.followSyncSource;
+      state.followSyncSource = source;
+      try {
+        await api("/api/admin/sync/follows", { method: "PATCH", body: { source }, admin: true });
+        toast(`追番同步来源已切换为 ${followSyncSourceLabel(source)}`, "good");
+      } catch (err) {
+        state.followSyncSource = previous;
+        select.value = previous;
+        toast(`保存追番同步来源失败：${err.message || String(err)}`, "warn", 5200);
+      }
+    });
+  }
+
   async function renderSubscriptions(force = false) {
+    await ensureFollowSyncSource();
     setActions(`
       <button class="btn" data-action="refresh">刷新</button>
-      <button class="btn" data-action="sync-follows" title="同步 Bangumi 追番与 WebDAV 收藏">同步</button>
+      <label class="follow-sync-source" title="选择追番同步使用 WebDAV、Bangumi 或两者">
+        <span>来源</span>
+        <select id="follow-sync-source" aria-label="追番同步来源">
+          <option value="both" ${state.followSyncSource === "both" ? "selected" : ""}>WebDAV + Bangumi</option>
+          <option value="webdav" ${state.followSyncSource === "webdav" ? "selected" : ""}>WebDAV</option>
+          <option value="bangumi" ${state.followSyncSource === "bangumi" ? "selected" : ""}>Bangumi</option>
+        </select>
+      </label>
+      <button class="btn" data-action="sync-follows" title="同步 ${followSyncSourceLabel(state.followSyncSource)} 追番数据">同步</button>
       <button class="btn" data-action="cache-followed">更新追番信息</button>
       <button class="btn" data-action="export-follows">导出追番</button>
       <button class="btn" data-action="import-follows">导入追番</button>
@@ -1329,6 +1403,7 @@
       <button class="btn" data-action="update-all">追更下载</button>
       <button class="btn primary" data-action="add-subscription">添加订阅</button>
     `);
+    bindFollowSyncSource();
     const hasCache = state.subscriptions.length > 0;
     if (hasCache) renderSubscriptionList();
     if (!hasCache || force) {
@@ -2088,9 +2163,10 @@
               <span class="ep-tile-sub">未下载</span>
             </button>`;
           }
+          const danmakuCached = !!item.entry.danmaku_cached;
           return `<button class="ep-tile player-ep-cell ${active ? "is-current" : ""} is-downloaded" type="button" data-action="player-episode" data-path="${esc(item.entry.path)}" data-title="${esc(item.entry.title || `第 ${item.label} 集`)}" data-episode="${esc(item.label)}">
             <span class="ep-tile-name">${esc(item.label)}</span>
-            <span class="ep-tile-sub">${active ? "播放中" : "✓ 已下载"}</span>
+            <span class="ep-tile-sub">${active ? "播放中" : `✓ 已下载${danmakuCached ? " · 弹幕已缓存" : ""}`}</span>
           </button>`;
         }).join("")}</div>`;
     }
@@ -2102,10 +2178,11 @@
           </div>`;
         }
         const active = currentNumber > 0 && Number(item.number) === currentNumber;
+        const danmakuCached = !!item.entry.danmaku_cached;
         return playerEpisodeRow({
           active,
           name: `第 ${item.label} 集`,
-          subHtml: active ? "正在播放" : '<span class="badge downloaded-badge">✓ 已下载</span>',
+          subHtml: active ? "正在播放" : `<span class="badge downloaded-badge">✓ 已下载</span>${danmakuCached ? '<span class="badge good">● 弹幕已缓存</span>' : ""}`,
           action: "player-episode",
           attrs: `data-path="${esc(item.entry.path)}" data-title="${esc(item.entry.title || `第 ${item.label} 集`)}" data-episode="${esc(item.label)}"`,
         });
@@ -2221,13 +2298,31 @@
       <p class="muted small">MKV / HEVC 等格式可能无法在浏览器中直接播放，可以改用本地播放器或在新窗口打开。</p>`;
   }
 
+  // Only files served from the Kazumi download directory can own a companion
+  // danmaku cache. Online episodes and OpenList streams do not have one.
+  function danmakuCacheablePath(path) {
+    const text = String(path || "");
+    if (/^\/kazumi-files\//i.test(text)) return text;
+    if (/^kazumi-files\//i.test(text)) return `/${text}`;
+    return "";
+  }
+
   function danmakuPanelTemplate(context) {
     const prefs = danmakuPrefs();
+    const cachePath = danmakuCacheablePath(context && context.currentPath);
+    const cached = !!(context && context.danmakuCached);
+    const cachedCount = Number(context && context.danmakuCount) || 0;
+    const cacheBadge = cached
+      ? `<span class="badge good" id="dm-cache-badge">● 弹幕已缓存${cachedCount ? ` ${cachedCount} 条` : ""}</span>`
+      : `<span class="badge good" id="dm-cache-badge" style="display:none">● 弹幕已缓存</span>`;
+    const cacheButton = cachePath
+      ? `<button class="btn small" type="button" id="dm-cache-button" data-action="danmaku-cache" data-path="${esc(cachePath)}" data-episode="${Number(context && context.episode) || 0}" data-subject="${Number(context && context.subjectId) || 0}" data-name="${esc(context.name || "")}">${cached ? "更新本地缓存" : "缓存到本地"}</button>`
+      : "";
     return `
       <div class="dm-panel" id="danmaku-panel">
         <div class="dm-head">
           <div class="grow">
-            <div class="dm-title">弹幕</div>
+            <div class="dm-title">弹幕 ${cacheBadge}</div>
             <div class="muted small" id="dm-desc">${context && context.subjectId ? "正在匹配弹幕…" : "缺少 Bangumi 条目 ID，可手动选择弹幕源"}</div>
           </div>
           <button class="btn small" type="button" data-action="danmaku-source">弹幕源</button>
@@ -2252,6 +2347,7 @@
           <b id="dm-speed-value">${prefs.speed} 秒</b>
         </label>
         <div class="dm-actions">
+          ${cacheButton}
           <button class="btn small ghost" type="button" data-action="danmaku-reload">重新加载弹幕</button>
         </div>
       </div>`;
@@ -2576,7 +2672,14 @@
     const entry = episodes[next];
     if (!entry || !entry.path) return;
     const label = formatEpisodeNumber(entry.episode || next + 1);
-    openPlayer(entry.path, entry.title || `第 ${label} 集`, false, { ...context, current: label, currentPath: entry.path, episode: Number(entry.number) || Number(entry.episode) || next + 1 });
+    openPlayer(entry.path, entry.title || `第 ${label} 集`, false, {
+      ...context,
+      current: label,
+      currentPath: entry.path,
+      episode: Number(entry.number) || Number(entry.episode) || next + 1,
+      danmakuCached: !!entry.danmaku_cached,
+      danmakuCount: Number(entry.danmaku_count) || 0,
+    });
   }
 
   function bindPlayerEpisodeControls() {
@@ -2857,6 +2960,20 @@
     if (desc) desc.textContent = text || "";
   }
 
+  function setDanmakuCacheState(cached, count = 0) {
+    const badge = document.getElementById("dm-cache-badge");
+    if (badge) {
+      badge.style.display = cached ? "" : "none";
+      badge.textContent = cached ? `● 弹幕已缓存${Number(count) > 0 ? ` ${Number(count)} 条` : ""}` : "● 弹幕已缓存";
+    }
+    const button = document.getElementById("dm-cache-button");
+    if (button) button.textContent = cached ? "更新本地缓存" : "缓存到本地";
+    if (state.playerContext) {
+      state.playerContext.danmakuCached = !!cached;
+      state.playerContext.danmakuCount = Number(count) || 0;
+    }
+  }
+
   async function loadPlayerDanmaku(context, force = false) {
     const layer = state.danmakuLayer;
     if (!layer) return;
@@ -2877,11 +2994,16 @@
     try {
       const query = new URLSearchParams({ bangumiId: String(subjectId), episode: String(episode) });
       if (context.name) query.set("keyword", context.name);
+      if (context.currentPath) query.set("path", context.currentPath);
+      if (force) query.set("refresh", "1");
       const payload = await api(`/api/danmaku?${query.toString()}`, { timeout: 20000 });
       const items = Array.isArray(payload.items) ? payload.items : [];
       layer.load(items);
+      setDanmakuCacheState(!!payload.cached, items.length);
       if (items.length) {
-        setDanmakuDesc(`共 ${items.length} 条`);
+        setDanmakuDesc(`共 ${items.length} 条${payload.cached ? "（本地缓存）" : ""}`);
+      } else if (payload.cached) {
+        setDanmakuDesc("本地缓存的弹幕为空，可手动选择其他弹幕源");
       } else if (payload.reason === "dandan_bangumi_not_found") {
         setDanmakuDesc("自动匹配未找到弹幕，可手动选择弹幕源");
       } else {
@@ -2891,6 +3013,42 @@
       state.danmakuLoadedFor = "";
       setDanmakuDesc("弹幕加载失败");
       toast(`弹幕加载失败：${err.message || String(err)}`, "warn", 5200);
+    }
+  }
+
+  // Cache the current local episode's danmaku without touching the video. The
+  // backend writes <episode>.danmaku.json next to the media file, which the
+  // player will use automatically on the next open (even offline).
+  async function cacheCurrentDanmaku() {
+    const context = state.playerContext;
+    const path = danmakuCacheablePath(context && context.currentPath);
+    if (!context || !path) {
+      toast("只有 Kazumi 下载目录中的视频可以单独缓存弹幕", "warn");
+      return;
+    }
+    showLoading("正在缓存弹幕…");
+    try {
+      const payload = await api("/api/admin/kazumi/danmaku/cache", {
+        method: "POST",
+        body: {
+          path,
+          name: context.name || "",
+          bangumi_id: Number(context.subjectId) || 0,
+          episode: Math.max(0, Math.floor(Number(context.episode) || 0)),
+        },
+        admin: true,
+        timeout: 35000,
+      });
+      const count = Number(payload && payload.count) || 0;
+      setDanmakuCacheState(true, count);
+      markFileDanmakuCached(path, count);
+      state.danmakuLoadedFor = "";
+      await loadPlayerDanmaku(context, false);
+      toast(`弹幕已缓存到本地${count ? `（${count} 条）` : ""}`, "good");
+    } catch (err) {
+      toast(`缓存弹幕失败：${err.message || String(err)}`, "warn", 5200);
+    } finally {
+      hideLoading();
     }
   }
 
@@ -3781,7 +3939,11 @@
       });
     });
     document.getElementById("add-cancel").onclick = () => closeDialog(modal);
-    document.getElementById("add-confirm").onclick = async () => {
+    const confirmAdd = document.getElementById("add-confirm");
+    confirmAdd.onclick = async () => {
+      if (confirmAdd.disabled) return;
+      confirmAdd.disabled = true;
+      confirmAdd.textContent = "添加中…";
       try {
         const body = mode === "bgm"
           ? { bgm_url: document.getElementById("add-bgm").value.trim() }
@@ -3791,9 +3953,12 @@
         await api("/api/admin/add", { method: "POST", body, admin: true });
         closeDialog(modal);
         toast("订阅已添加", "good");
-        await renderSubscriptions();
+        await renderSubscriptions(true);
       } catch (err) {
         toast(err.message, "bad");
+      } finally {
+        confirmAdd.disabled = false;
+        confirmAdd.textContent = "添加";
       }
     };
   }
@@ -3911,10 +4076,23 @@
     }
   }
 
+  function updateHistoryManageUI() {
+    const manage = !!state.history.manage;
+    $$("[data-action='history-manage']").forEach((button) => {
+      button.classList.toggle("is-active", manage);
+      button.setAttribute("aria-pressed", String(manage));
+      button.title = manage ? "退出管理" : "管理历史记录";
+      button.setAttribute("aria-label", button.title);
+    });
+    const clear = document.getElementById("history-clear");
+    if (clear) clear.classList.toggle("hidden", !manage);
+  }
+
   function renderHistoryContent() {
     const host = historyHost();
     if (!host) return;
     const filter = state.history.filter || "all";
+    updateHistoryManageUI();
     host.innerHTML = `
       <div class="collect-page history-page">
         <div class="collect-head">
@@ -4004,7 +4182,7 @@
           <div class="collect-foot history-actions">
             <button class="btn small primary" type="button" data-action="history-play" data-key="${key}">继续观看</button>
             ${Number(item.subject_id) > 0 ? `<button class="btn small" type="button" data-action="history-detail" data-id="${Number(item.subject_id)}">详情</button>` : ""}
-            <button class="btn small danger" type="button" data-action="history-delete" data-key="${key}">删除</button>
+            ${state.history.manage ? `<button class="btn small danger history-delete" type="button" data-action="history-delete" data-key="${key}" title="删除该记录" aria-label="删除该记录">${DELETE_ICON}</button>` : ""}
           </div>
         </div>
       </div>`;
@@ -4082,6 +4260,8 @@
   async function deleteHistoryItem(key) {
     const item = historyItemByKey(key);
     if (!item) return;
+    const episodeLabel = item.episode_title || `第 ${formatEpisodeNumber(item.episode || 1)} 集`;
+    if (!confirm(`删除「${historyTitle(item)} · ${episodeLabel}」这条观看记录？此操作无法撤销。`)) return;
     const query = new URLSearchParams({
       subject_id: String(Number(item.subject_id) || 0),
       name: item.bangumi_name || "",
@@ -7221,11 +7401,89 @@
     else renderWatch();
   }
 
-  async function addKazumiSubject(id) {
-    await api("/api/admin/add", { method: "POST", body: { bgm_id: id }, admin: true });
-    toast("已添加订阅", "good");
-    closeDialog(modal);
-    await renderRoute(true);
+  async function addKazumiSubject(id, target = null) {
+    const subjectId = Number(id) || Number(state.detail.subjectId) || 0;
+    if (!subjectId) throw new Error("缺少 Bangumi 条目 ID");
+    const subject = state.detail.subject || {};
+    const local = state.detail.local || {};
+    const names = [subject.name_cn, subject.name, local.display_name, local.bangumi_name, local.name, state.detail.name]
+      .map((value) => String(value || "").trim())
+      .filter(Boolean)
+      .filter((value, index, list) => list.indexOf(value) === index);
+    const localName = names[0] || "";
+    if (!localName) throw new Error("番剧信息还在加载，请稍后重试");
+    if (target) {
+      target.disabled = true;
+      target.textContent = "添加中…";
+    }
+    try {
+      // Adding a subscription only writes local data. The backend queues the
+      // optional Bangumi collection write in the background, so this returns
+      // immediately instead of waiting for the network.
+      const payload = await api("/api/admin/bangumi/collection", {
+        method: "POST",
+        body: {
+          subject_id: subjectId,
+          type: 3,
+          name: localName,
+          cover: detailCover(),
+          update_day: local.update_day || "",
+          display_name: subject.name_cn || local.display_name || "",
+          aliases: names.slice(1),
+        },
+        admin: true,
+      });
+      const finalName = payload.local_name || localName;
+      state.detail.collectionType = 3;
+      state.detail.collectionLoaded = true;
+      state.detail.subscribed = true;
+      state.detail.local = {
+        ...(local || {}),
+        bangumi_name: finalName,
+        name: (local && local.name) || finalName,
+        display_name: (local && local.display_name) || subject.name_cn || "",
+        update_day: (local && local.update_day) || "",
+        cover: (local && local.cover) || detailCover(),
+        collection_type: 3,
+      };
+      clearedCollections.delete(subjectId);
+      detailMemory.delete(subjectId);
+      const subscriptions = state.subscriptions || (state.subscriptions = []);
+      const item = {
+        id: finalName,
+        subject_id: subjectId,
+        bangumi_name: finalName,
+        name: finalName,
+        display_name: state.detail.local.display_name,
+        update_day: state.detail.local.update_day,
+        cover: state.detail.local.cover,
+        collection_type: 3,
+        status: 1,
+        episode: 0,
+        downloaded_count: 0,
+      };
+      const existing = subscriptions.find((entry) =>
+        Number(entry.subject_id) === subjectId || entry.bangumi_name === finalName);
+      if (existing) Object.assign(existing, item);
+      else subscriptions.unshift(item);
+      renderDetail();
+      if (state.route === "subscriptions") renderSubscriptionList();
+      else if (state.route === "timeline") renderTimelineContent();
+      // Rebuild the cached index in the background so a later refresh sees the
+      // new subscription even if the 10s index cache is still warm.
+      api("/api/index/index?refresh=1").then((next) => {
+        if (!Array.isArray(next.data)) return;
+        state.subscriptions = next.data;
+        if (state.route === "subscriptions") renderSubscriptionList();
+      }).catch(() => {});
+      if (payload.add_error) toast(`已加入追番，但同步本地信息失败：${payload.add_error}`, "warn", 6000);
+      else toast("已添加订阅", "good");
+    } finally {
+      if (target && target.isConnected) {
+        target.disabled = false;
+        target.textContent = "添加订阅";
+      }
+    }
   }
 
   // ---------- kazumi ----------
@@ -7259,6 +7517,46 @@
           <div class="grow"><div class="title">${esc(item.name)} <span class="badge muted">${esc(item.version || "-")}</span></div><div class="sub">${esc(item.author || "KazumiRules")} · ${item.installed ? "已安装 " + esc(item.installed_version || "") : "未安装"}</div></div>
           <div class="actions">${item.installed ? '<span class="badge good">已安装</span>' : `<button class="btn small primary" data-action="kazumi-install" data-name="${esc(item.name)}">安装</button>`}</div>
         </div>`).join("")}</div></div>`;
+  }
+
+  function downloadSettingsTemplate(settings) {
+    const value = settings || {};
+    const episodes = Number(value.download_parallel_episodes) || 3;
+    const segments = Number(value.download_parallel_segments) || 4;
+    return `<div class="panel"><div class="panel-head"><h2>下载设置</h2><span class="badge muted">参考 Kazumi</span></div>
+      <p class="muted small">调整同时下载的集数与分片数；修改只影响之后开始的任务。</p>
+      <div class="grid form-grid">
+        <label class="field"><span>同时下载集数：<b id="download-episodes-value">${episodes} 集</b></span>
+          <input id="download-parallel-episodes" type="range" min="1" max="5" step="1" value="${episodes}" />
+          <span class="muted small">并行下载的剧集数量（1–5）</span>
+        </label>
+        <label class="field"><span>分片并发数：<b id="download-segments-value">${segments} 个</b></span>
+          <input id="download-parallel-segments" type="range" min="1" max="10" step="1" value="${segments}" />
+          <span class="muted small">每集同时下载的分片数量（1–10）</span>
+        </label>
+      </div>
+      <div class="divider"></div>
+      <div class="chips">
+        <label class="chip"><input id="download-danmaku" type="checkbox" ${value.download_danmaku !== false ? "checked" : ""} /> 缓存弹幕</label>
+      </div>
+      <p class="muted small">开启后，视频下载完成时会同时缓存本集弹幕到同目录的 <span class="mono">&lt;集数&gt;.danmaku.json</span>，离线播放也能显示弹幕；弹幕获取失败不会影响视频下载。</p>
+      <div class="dialog-actions" style="justify-content:flex-start;margin-top:14px">
+        <button class="btn primary" data-action="kazumi-save-download-settings">保存设置</button>
+        <span class="muted small">并发较高可能触发站点限速。</span>
+      </div></div>`;
+  }
+
+  function bindDownloadSettings() {
+    const bind = (id, labelId, suffix) => {
+      const input = document.getElementById(id);
+      const label = document.getElementById(labelId);
+      if (!input || !label) return;
+      const update = () => { label.textContent = `${input.value} ${suffix}`; };
+      input.addEventListener("input", update);
+      update();
+    };
+    bind("download-parallel-episodes", "download-episodes-value", "集");
+    bind("download-parallel-segments", "download-segments-value", "个");
   }
 
   function networkSettingsTemplate(settings) {
@@ -7345,6 +7643,23 @@
     await refreshFiles("network");
   }
 
+  async function saveKazumiDownloadSettings() {
+    const episodes = Number(document.getElementById("download-parallel-episodes").value) || 3;
+    const segments = Number(document.getElementById("download-parallel-segments").value) || 4;
+    const danmaku = !!document.getElementById("download-danmaku").checked;
+    await api("/api/admin/kazumi/settings", {
+      method: "PATCH",
+      body: {
+        download_parallel_episodes: episodes,
+        download_parallel_segments: segments,
+        download_danmaku: danmaku,
+      },
+      admin: true,
+    });
+    toast("下载设置已保存", "good");
+    await refreshFiles("download");
+  }
+
   function episodeFromName(name, fallback) {
     const match = String(name || "").match(/(\d+(?:\.\d+)?)/);
     if (!match) return fallback;
@@ -7403,6 +7718,7 @@
     return `
       <div class="chips settings-files-tabs">
         <button class="chip ${tab === "tasks" ? "active" : ""}" data-action="files-tab" data-tab="tasks">下载任务 <span class="badge muted">${tasks.length}</span></button>
+        <button class="chip ${tab === "download" ? "active" : ""}" data-action="files-tab" data-tab="download">下载设置</button>
         <button class="chip ${tab === "files" ? "active" : ""}" data-action="files-tab" data-tab="files">媒体文件 <span class="badge muted">${files.length}</span></button>
         <button class="chip ${tab === "installed" ? "active" : ""}" data-action="files-tab" data-tab="installed">已安装规则 <span class="badge muted">${rules.length}</span></button>
         <button class="chip ${tab === "catalog" ? "active" : ""}" data-action="files-tab" data-tab="catalog">规则仓库</button>
@@ -7414,6 +7730,7 @@
   function filesBodyHTML() {
     const { tab, tasks, files, rules, catalog, settings } = state.files;
     return tab === "tasks" ? tasksTemplate(tasks)
+      : tab === "download" ? downloadSettingsTemplate(settings)
       : tab === "files" ? filesTemplate(files)
       : tab === "installed" ? installedRulesTemplate(rules)
       : tab === "catalog" ? catalogTemplate(catalog)
@@ -7429,6 +7746,7 @@
     host.innerHTML = `${filesTabsHTML()}<div id="files-body">${filesBodyHTML()}</div>`;
     if (tab === "catalog") bindCatalogFilter();
     if (tab === "tasks") bindTaskGroups();
+    if (tab === "download") bindDownloadSettings();
     if (scroll) withPreservedScroll(scroll);
   }
 
@@ -7635,6 +7953,8 @@
         episode: label,
         path: `/kazumi-files/${normalizeKazumiFilePath(file.path)}`,
         title: `${group.title} EP${label}`,
+        danmaku_cached: !!file.danmaku_cached,
+        danmaku_count: Number(file.danmaku_count) || 0,
       };
     });
     const current = currentFile ? mediaFileEpisode(currentFile) : 0;
@@ -7643,11 +7963,13 @@
       name: group.title,
       displayName: group.displayName || group.title,
       cover: group.cover || "",
-      subjectId: Number(group.subjectId) || 0,
+      subjectId: Number(group.subjectId) || Number(currentFile && currentFile.bangumi_id) || 0,
       episodes,
       current: current > 0 ? formatEpisodeNumber(current) : "",
       currentPath: currentFile && currentFile.path ? `/kazumi-files/${normalizeKazumiFilePath(currentFile.path)}` : "",
       episode: current,
+      danmakuCached: !!(currentFile && currentFile.danmaku_cached),
+      danmakuCount: Number(currentFile && currentFile.danmaku_count) || 0,
     };
   }
 
@@ -7669,12 +7991,13 @@
       const cover = coverURL(group.cover);
       const latestEpisode = group.latest ? mediaFileEpisode(group.latest) : 0;
       const fallback = esc(String(group.title).slice(0, 1) || "▤");
+      const danmakuCached = group.files.filter((file) => file.danmaku_cached).length;
       return `
       <details class="media-group" data-group="${esc(group.key)}">
         <summary class="media-group-head">
           ${cover ? `<img class="file-cover" loading="lazy" src="${esc(cover)}" alt="" referrerpolicy="no-referrer" onerror="this.style.display='none'" />` : `<div class="file-cover file-cover-fallback">${fallback}</div>`}
           <div class="grow">
-            <div class="title">${esc(group.title)} <span class="badge muted">${group.files.length} 集</span></div>
+            <div class="title">${esc(group.title)} <span class="badge muted">${group.files.length} 集</span>${danmakuCached ? `<span class="badge good">● 弹幕已缓存 ${danmakuCached}/${group.files.length}</span>` : ""}</div>
             <div class="sub">${latestEpisode ? `最新 EP ${formatEpisodeNumber(latestEpisode)} · ` : ""}${formatSize(group.totalSize)} · ${esc(formatTime(group.modified))} · 点击展开选集</div>
           </div>
           <span class="media-chevron" aria-hidden="true">▾</span>
@@ -7684,15 +8007,19 @@
       const episodeLabel = episodeNumber ? formatEpisodeNumber(episodeNumber) : "";
       const episodeTitle = file.title || file.name;
       const extraTitle = episodeExtraTitle(episodeTitle, episodeLabel);
+      const cached = !!file.danmaku_cached;
+      const cachedCount = Number(file.danmaku_count) || 0;
+      const subjectId = Number(group.subjectId) || Number(file.bangumi_id) || 0;
       return `
           <div class="row file-row">
             <span class="badge ${episodeLabel ? "warn" : "muted"}">${episodeLabel ? `EP ${episodeLabel}` : "EP ?"}</span>
             <div class="grow">
-              <div class="title">${esc(episodeLabel || episodeTitle)}</div>
+              <div class="title">${esc(episodeLabel || episodeTitle)} ${cached ? `<span class="badge good" title="本地已有 ${cachedCount || "该集"} 条弹幕缓存">● 弹幕已缓存${cachedCount ? ` ${cachedCount} 条` : ""}</span>` : ""}</div>
               <div class="sub">${extraTitle ? `${esc(extraTitle)} · ` : ""}${formatSize(file.size)} · ${esc(formatTime(file.modified))} · ${esc(file.path)}</div>
             </div>
             <div class="actions">
               <button class="btn small" data-action="play-file" data-path="${esc(file.path)}" data-episode="${esc(episodeLabel)}" data-name="${esc(group.title)}${episodeLabel ? ` EP${esc(episodeLabel)}` : ""}">播放</button>
+              <button class="btn small ${cached ? "" : "primary"}" data-action="cache-file-danmaku" data-path="${esc(file.path)}" data-episode="${esc(episodeNumber)}" data-name="${esc(file.bangumi_name || group.title)}" data-subject="${subjectId}">${cached ? "更新弹幕" : "缓存弹幕"}</button>
               <a class="btn small" href="/kazumi-files/${esc(encodePathSegments(file.path))}" target="_blank" rel="noopener">打开</a>
               <button class="btn small danger" data-action="delete-file" data-path="${esc(file.path)}">删除</button>
             </div>
@@ -7831,6 +8158,44 @@
     detailMemory.clear();
     toast("Kazumi 缓存已清除", "good");
     await renderRoute(true);
+  }
+
+  function markFileDanmakuCached(path, count) {
+    const wanted = normalizeKazumiFilePath(path);
+    if (!wanted) return;
+    const file = (state.files.files || []).find((item) => normalizeKazumiFilePath(item.path) === wanted);
+    if (!file) return;
+    file.danmaku_cached = true;
+    file.danmaku_count = Number(count) || 0;
+  }
+
+  // The media file page offers the same independent cache action as the
+  // player, so users can cache danmaku for multiple episodes from one list.
+  async function cacheFileDanmaku(path, name, episode, subjectId) {
+    if (!path) return;
+    const snapshot = captureScrollPosition();
+    showLoading("正在缓存弹幕…");
+    try {
+      const payload = await api("/api/admin/kazumi/danmaku/cache", {
+        method: "POST",
+        body: {
+          path,
+          name: name || "",
+          bangumi_id: Number(subjectId) || 0,
+          episode: Number(episode) || 0,
+        },
+        admin: true,
+        timeout: 35000,
+      });
+      const count = Number(payload && payload.count) || 0;
+      markFileDanmakuCached(path, count);
+      renderFilesContent(true, snapshot);
+      toast(`弹幕已缓存到本地${count ? `（${count} 条）` : ""}`, "good");
+    } catch (err) {
+      toast(`缓存弹幕失败：${err.message || String(err)}`, "warn", 5200);
+    } finally {
+      hideLoading();
+    }
   }
 
   async function deleteFile(path) {
@@ -8410,6 +8775,7 @@
 
   function setSettingsSection(section, scroll = true) {
     state.settingsSection = normalizeSettingsSection(section);
+    if (state.settingsSection !== "history") state.history.manage = false;
     try { localStorage.setItem("uani_settings_section", state.settingsSection); } catch (_) {}
     $$("[data-settings-section]").forEach((pane) => pane.classList.toggle("hidden", pane.dataset.settingsSection !== state.settingsSection));
     $$('[data-action="settings-section"]').forEach((button) => button.classList.toggle("active", button.dataset.section === state.settingsSection));
@@ -8502,9 +8868,10 @@
                 <div class="spacer"></div>
                 <button class="btn small" data-action="history-sync" title="与 WebDAV 同步观看历史">同步</button>
                 <button class="btn small" data-action="history-refresh" title="重新加载观看记录">刷新</button>
-                <button class="btn small danger" data-action="history-clear">清空历史</button>
+                <button class="btn small danger ${state.history.manage ? "" : "hidden"}" id="history-clear" type="button" data-action="history-clear" title="清空全部观看历史">清空历史</button>
+                <button class="btn small history-manage ${state.history.manage ? "is-active" : ""}" type="button" data-action="history-manage" title="${state.history.manage ? "退出管理" : "管理历史记录"}" aria-label="${state.history.manage ? "退出管理" : "管理历史记录"}" aria-pressed="${state.history.manage ? "true" : "false"}">${MANAGE_ICON}</button>
               </div>
-              <p class="muted small settings-history-desc">按最近观看时间展示在线与缓存记录，可继续播放、搜索、删除单条或清空全部。</p>
+              <p class="muted small settings-history-desc">按最近观看时间展示在线与缓存记录，可继续播放、搜索；进入管理后可删除单条或清空全部。</p>
               <div id="settings-history-body"><div class="loading is-inline"><span class="spin"></span><span>正在加载观看历史…</span></div></div>
             </section>
           </section>
@@ -8799,37 +9166,49 @@
       toast("请先在设置中填写管理令牌", "warn");
       return;
     }
-    showLoading("正在同步追番…");
+    const select = document.getElementById("follow-sync-source");
+    const source = (select && select.value) || state.followSyncSource || "both";
+    state.followSyncSource = source;
+    showLoading(`正在同步追番（${followSyncSourceLabel(source)}）…`);
     const messages = [];
     try {
-      const webdav = await api("/api/admin/webdav", { admin: true }).catch(() => null);
-      if (webdav && webdav.enabled && webdav.url) {
-        try {
-          const payload = await api("/api/admin/webdav/sync", {
-            method: "POST",
-            body: { direction: webdav.sync_direction || "download" },
-            admin: true,
-          });
-          messages.push(payload.message || "WebDAV 同步完成");
-        } catch (err) {
-          messages.push(`WebDAV 同步失败：${err.message || String(err)}`);
+      if (followSyncSourceIncludes(source, "webdav")) {
+        const webdav = await api("/api/admin/webdav", { admin: true }).catch(() => null);
+        if (webdav && webdav.enabled && webdav.url) {
+          try {
+            const payload = await api("/api/admin/webdav/sync", {
+              method: "POST",
+              body: { direction: webdav.sync_direction || "download" },
+              admin: true,
+            });
+            messages.push(payload.message || "WebDAV 同步完成");
+          } catch (err) {
+            messages.push(`WebDAV 同步失败：${err.message || String(err)}`);
+          }
         }
       }
-      const bangumi = await api("/api/admin/bangumi/sync", { admin: true }).catch(() => null);
-      if (bangumi && bangumi.token_configured) {
-        try {
-          const payload = await api("/api/admin/bangumi/sync", { method: "POST", body: {}, admin: true });
-          const summary = payload.summary || {};
-          messages.push(`Bangumi 同步完成：新增 ${summary.added || 0}，已存在 ${summary.existing || 0}`);
-        } catch (err) {
-          messages.push(`Bangumi 同步失败：${err.message || String(err)}`);
+      if (followSyncSourceIncludes(source, "bangumi")) {
+        const bangumi = await api("/api/admin/bangumi/sync", { admin: true }).catch(() => null);
+        if (bangumi && bangumi.token_configured) {
+          try {
+            const payload = await api("/api/admin/bangumi/sync", { method: "POST", body: {}, admin: true });
+            const summary = payload.summary || {};
+            messages.push(`Bangumi 同步完成：新增 ${summary.added || 0}，已存在 ${summary.existing || 0}`);
+          } catch (err) {
+            messages.push(`Bangumi 同步失败：${err.message || String(err)}`);
+          }
         }
       }
     } finally {
       hideLoading();
     }
     if (!messages.length) {
-      showNotice("同步未执行", "还没有配置 Bangumi Access Token 或 WebDAV 同步。可前往「设置 → 同步与镜像」配置后重试。", "warn");
+      const missing = source === "webdav"
+        ? "还没有启用 WebDAV 同步（需要填写地址并勾选启用）。"
+        : source === "bangumi"
+          ? "还没有配置 Bangumi Access Token。"
+          : "还没有配置 Bangumi Access Token 或 WebDAV 同步。";
+      showNotice("同步未执行", `${missing} 可前往「设置 → 同步与镜像」配置后重试。`, "warn");
       return;
     }
     const failed = messages.some((message) => message.includes("失败"));

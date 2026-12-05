@@ -102,6 +102,8 @@ code { background: rgba(255,255,255,.08); padding: 1px 6px; border-radius: 6px; 
 .topbar h1 { margin: 0; font-size: 24px; letter-spacing: .2px; }
 .page-subtitle { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
 .topbar-actions { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.follow-sync-source { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.follow-sync-source select { width: auto; padding: 7px 10px; font-size: 12px; }
 .view { padding: 8px 32px 48px; flex: 1; transition: opacity .16s ease, transform .16s ease; }
 .view.route-switching { opacity: .45; transform: translateY(2px); }
 .view > * { animation: rise .22s ease both; }
@@ -1537,3 +1539,18 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 .history-progress i { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .2s ease; }
 .history-actions { margin-top: 2px; }
 .history-actions .btn.danger { color: var(--bad); }
+.btn.small.history-manage {
+  width: 32px; height: 32px; min-height: 32px; padding: 0;
+  display: inline-grid; place-items: center; border-radius: 10px;
+}
+.btn.small.history-manage svg { width: 15px; height: 15px; fill: currentColor; }
+.btn.small.history-manage.is-active {
+  color: #fff;
+  background: rgba(139,124,255,.28);
+  border-color: rgba(139,124,255,.7);
+}
+.btn.small.history-delete {
+  width: 30px; height: 30px; min-height: 30px; padding: 0;
+  display: inline-grid; place-items: center; border-radius: 9px;
+}
+.btn.small.history-delete svg { width: 15px; height: 15px; fill: currentColor; }

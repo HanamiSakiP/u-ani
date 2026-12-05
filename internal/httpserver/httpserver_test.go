@@ -20,6 +20,7 @@ import (
 	"github.com/HanamiSakiP/u-ani/internal/config"
 	"github.com/HanamiSakiP/u-ani/internal/db"
 	"github.com/HanamiSakiP/u-ani/internal/model"
+	"github.com/HanamiSakiP/u-ani/internal/utils"
 )
 
 const testToken = "test-admin-token"
@@ -766,6 +767,39 @@ func TestAdminKazumiRepositoryAndSettings(t *testing.T) {
 	}
 
 	resp = request(t, server, http.MethodPatch, "/api/admin/kazumi/settings", map[string]any{
+		"download_parallel_episodes": 4,
+		"download_parallel_segments": 6,
+		"download_danmaku":           false,
+	}, testToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("download settings patch status = %d", resp.StatusCode)
+	}
+	settings = decodeJSON(t, resp)
+	if settings["download_parallel_episodes"] != float64(4) || settings["download_parallel_segments"] != float64(6) || settings["download_danmaku"] != false {
+		t.Fatalf("download settings = %#v", settings)
+	}
+	if config.Cfg.KazumiDownload.ParallelEpisodes != 4 || config.Cfg.KazumiDownload.ParallelSegments != 6 || config.Cfg.KazumiDownload.DownloadDanmaku {
+		t.Fatalf("download config not saved: %#v", config.Cfg.KazumiDownload)
+	}
+	// Saving network settings later must not reset the download limits.
+	resp = request(t, server, http.MethodPatch, "/api/admin/kazumi/settings", map[string]any{
+		"image_acceleration": "ech",
+	}, testToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("network settings patch status = %d", resp.StatusCode)
+	}
+	if config.Cfg.KazumiDownload.ParallelEpisodes != 4 || config.Cfg.KazumiDownload.ParallelSegments != 6 || config.Cfg.KazumiDownload.DownloadDanmaku {
+		t.Fatalf("network save reset download settings: %#v", config.Cfg.KazumiDownload)
+	}
+
+	resp = request(t, server, http.MethodPatch, "/api/admin/kazumi/settings", map[string]any{
+		"download_parallel_episodes": 9,
+	}, testToken)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid download settings status = %d", resp.StatusCode)
+	}
+
+	resp = request(t, server, http.MethodPatch, "/api/admin/kazumi/settings", map[string]any{
 		"rules_mirror": "nope",
 	}, testToken)
 	if resp.StatusCode != http.StatusBadRequest {
@@ -1104,12 +1138,17 @@ func TestKazumiSubjectDetailSectionsAndCache(t *testing.T) {
 
 func TestBangumiCollectionSwitch(t *testing.T) {
 	setupHTTPTest(t)
+	remoteCalls := make(chan struct{}, 1)
 	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/v0/users/-/collections/101" {
 			if r.Header.Get("Authorization") != "Bearer token" {
 				t.Errorf("authorization = %q", r.Header.Get("Authorization"))
 			}
 			w.WriteHeader(http.StatusNoContent)
+			select {
+			case remoteCalls <- struct{}{}:
+			default:
+			}
 			return
 		}
 		http.NotFound(w, r)
@@ -1132,6 +1171,14 @@ func TestBangumiCollectionSwitch(t *testing.T) {
 		t.Fatalf("set collection status = %d", resp.StatusCode)
 	}
 	resp.Body.Close()
+
+	// The local cache is written before the response; the Bangumi write is
+	// queued in the background so the UI never waits for the network.
+	select {
+	case <-remoteCalls:
+	case <-time.After(3 * time.Second):
+		t.Fatal("background collection sync did not reach the API")
+	}
 
 	resp = request(t, server, http.MethodGet, "/api/admin/bangumi/collection/101", nil, testToken)
 	if resp.StatusCode != http.StatusOK {
@@ -1182,6 +1229,57 @@ func TestBangumiCollectionSwitchWithoutTokenAddsLocalSubscription(t *testing.T) 
 	}
 }
 
+func TestSubscriptionFromCachedBrowseKeepsCover(t *testing.T) {
+	setupHTTPTest(t)
+	remote := "https://lain.bgm.tv/pic/cover/l/ab/cd/555.jpg"
+	dir, file := utils.ConvertCoverURLToPath(remote)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	localized := "/covers/" + utils.NormalizePath(remote)
+
+	// Covers that predate this fix may still be stored as a localized path.
+	if got := localCoverPath(localized); got != localized {
+		t.Fatalf("localized cover path = %q, want %q", got, localized)
+	}
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+	resp := request(t, server, http.MethodPost, "/api/admin/bangumi/collection", map[string]any{
+		"subject_id": 555,
+		"type":       3,
+		"name":       "缓存封面番剧",
+		"cover":      localized,
+		"update_day": "Mon",
+	}, testToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("add cached subscription = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	bangumi, err := db.Conn.GetBangumiByName("缓存封面番剧")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.TrimPrefix(localized, "/covers/"); bangumi.Cover != want {
+		t.Fatalf("stored cover = %q, want %q", bangumi.Cover, want)
+	}
+
+	resp = request(t, server, http.MethodGet, "/api/index/index?refresh=1", nil, "")
+	index := decodeJSON(t, resp)
+	data, _ := index["data"].([]any)
+	if len(data) != 1 {
+		t.Fatalf("index data = %#v", index["data"])
+	}
+	item, _ := data[0].(map[string]any)
+	if item["cover"] != localized {
+		t.Fatalf("subscription cover = %v, want %v", item["cover"], localized)
+	}
+}
+
 func TestCalendarAndTimelineShowDownloadedEpisodes(t *testing.T) {
 	setupHTTPTest(t)
 	seedBangumi(t, "", 0)
@@ -1223,6 +1321,45 @@ func TestCalendarAndTimelineShowDownloadedEpisodes(t *testing.T) {
 	entry, _ := mon[0].(map[string]any)
 	if entry["downloaded_count"] != float64(2) || entry["installed_count"] != float64(4) {
 		t.Fatalf("calendar downloaded info = %#v", entry)
+	}
+}
+
+func TestCalendarExcludesUnsubscribed(t *testing.T) {
+	setupHTTPTest(t)
+	seedBangumi(t, "", 0)
+	if err := db.Conn.SaveBangumi(model.WebsiteBangumi{ID: "b2", Name: "Timetable Only", UpdateDay: "Tue"}); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+	resp := request(t, server, http.MethodGet, "/api/calendar", nil, "")
+	calendar := decodeJSON(t, resp)
+	mon, _ := calendar["mon"].([]any)
+	if len(mon) != 1 {
+		t.Fatalf("subscribed bangumi missing from calendar: %#v", calendar["mon"])
+	}
+	if tue, _ := calendar["tue"].([]any); len(tue) != 0 {
+		t.Fatalf("timetable-only bangumi leaked into calendar: %#v", calendar["tue"])
+	}
+
+	followed, err := db.Conn.GetFollowed("Test Anime")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unsubscribing keeps the followed row as a soft-deleted tombstone so a
+	// later re-subscribe can reuse its settings. The calendar is the user's
+	// own schedule, so that tombstone must not appear at all.
+	followed.Status = db.FollowedStatusDeleted
+	if err := db.Conn.SaveFollowed(followed); err != nil {
+		t.Fatal(err)
+	}
+
+	resp = request(t, server, http.MethodGet, "/api/calendar", nil, "")
+	calendar = decodeJSON(t, resp)
+	mon, _ = calendar["mon"].([]any)
+	if len(mon) != 0 {
+		t.Fatalf("unsubscribed bangumi still in calendar: %#v", calendar["mon"])
 	}
 }
 
@@ -1762,5 +1899,44 @@ func TestCalendarItemPayloadSeasonFields(t *testing.T) {
 	}
 	if payload["eps"] != 12 {
 		t.Fatalf("eps = %v, want 12", payload["eps"])
+	}
+}
+
+func TestAdminFollowSyncSource(t *testing.T) {
+	setupKazumiHTTPTest(t)
+	config.Cfg.Sync = config.SyncConfig{}
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+
+	resp := request(t, server, http.MethodGet, "/api/admin/sync/follows", nil, testToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("follow sync status = %d", resp.StatusCode)
+	}
+	if payload := decodeJSON(t, resp); payload["source"] != config.FollowSyncBoth {
+		t.Fatalf("default follow source = %#v", payload)
+	}
+
+	resp = request(t, server, http.MethodPatch, "/api/admin/sync/follows", map[string]any{"source": "webdav"}, testToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("follow sync patch = %d", resp.StatusCode)
+	}
+	if payload := decodeJSON(t, resp); payload["source"] != config.FollowSyncWebDAV {
+		t.Fatalf("patched follow source = %#v", payload)
+	}
+	if config.Cfg.Sync.FollowSource != config.FollowSyncWebDAV {
+		t.Fatalf("config follow source = %q", config.Cfg.Sync.FollowSource)
+	}
+
+	resp = request(t, server, http.MethodPatch, "/api/admin/sync/follows", map[string]any{"source": "ftp"}, testToken)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid follow source status = %d", resp.StatusCode)
+	}
+	if config.Cfg.Sync.FollowSource != config.FollowSyncWebDAV {
+		t.Fatalf("invalid source changed config: %q", config.Cfg.Sync.FollowSource)
+	}
+
+	resp = request(t, server, http.MethodGet, "/api/admin/sync/follows", nil, "")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unauthenticated follow source status = %d", resp.StatusCode)
 	}
 }

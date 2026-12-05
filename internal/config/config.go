@@ -95,6 +95,48 @@ type KazumiConfig struct {
 	ImageAcceleration   string   `toml:"image_acceleration" json:"image_acceleration"`
 }
 
+const (
+	// DefaultKazumiParallelEpisodes keeps the pre-setting concurrency for
+	// existing users while still allowing Kazumi-style tuning.
+	DefaultKazumiParallelEpisodes = 3
+	DefaultKazumiParallelSegments = 4
+)
+
+// KazumiDownloadConfig controls the streaming downloader. The limits mirror
+// Kazumi's download settings page: simultaneous episodes and simultaneous
+// fragments per episode, plus an optional danmaku cache written next to the
+// video for offline playback.
+type KazumiDownloadConfig struct {
+	ParallelEpisodes int  `toml:"parallel_episodes" json:"parallel_episodes"`
+	ParallelSegments int  `toml:"parallel_segments" json:"parallel_segments"`
+	DownloadDanmaku  bool `toml:"download_danmaku" json:"download_danmaku"`
+}
+
+// EffectiveParallelEpisodes returns a usable episode concurrency, even when an
+// older config file does not contain the new section yet.
+func (c KazumiDownloadConfig) EffectiveParallelEpisodes() int {
+	value := c.ParallelEpisodes
+	if value < 1 {
+		return DefaultKazumiParallelEpisodes
+	}
+	if value > 5 {
+		return 5
+	}
+	return value
+}
+
+// EffectiveParallelSegments returns a usable fragment concurrency.
+func (c KazumiDownloadConfig) EffectiveParallelSegments() int {
+	value := c.ParallelSegments
+	if value < 1 {
+		return DefaultKazumiParallelSegments
+	}
+	if value > 10 {
+		return 10
+	}
+	return value
+}
+
 // BangumiConfig contains the Bangumi (bgm.tv) account used by the
 // subscription sync feature. SyncTypes selects which collection buckets are
 // imported, for example ["watching"] or ["watching", "wish"].
@@ -105,6 +147,44 @@ type BangumiConfig struct {
 	SyncTypesVersion int      `toml:"sync_types_version" json:"sync_types_version"`
 	SyncEnabled      bool     `toml:"sync_enabled" json:"sync_enabled"`
 	LastSync         int64    `toml:"last_sync" json:"last_sync"`
+}
+
+// Follow sync source values. "both" keeps the historical behaviour of syncing
+// WebDAV collectibles and importing Bangumi follows in one action.
+const (
+	FollowSyncBoth    = "both"
+	FollowSyncWebDAV  = "webdav"
+	FollowSyncBangumi = "bangumi"
+)
+
+// SyncConfig controls which backends the 追番 sync action uses.
+type SyncConfig struct {
+	FollowSource string `toml:"follow_source" json:"follow_source"`
+}
+
+// NormalizeFollowSyncSource accepts the Web UI / CLI spelling of a follow sync
+// source and returns the canonical value.
+func NormalizeFollowSyncSource(value string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "both", "all", "webdav+bangumi", "bangumi+webdav":
+		return FollowSyncBoth, nil
+	case "webdav", "dav":
+		return FollowSyncWebDAV, nil
+	case "bangumi", "bgm":
+		return FollowSyncBangumi, nil
+	default:
+		return "", fmt.Errorf("sync.follow_source should be both, webdav or bangumi")
+	}
+}
+
+// EffectiveFollowSource returns a usable value for older configs that do not
+// contain the [sync] section yet.
+func (c SyncConfig) EffectiveFollowSource() string {
+	value, err := NormalizeFollowSyncSource(c.FollowSource)
+	if err != nil {
+		return FollowSyncBoth
+	}
+	return value
 }
 
 // WebDAVConfig stores an optional WebDAV endpoint used to sync collection
@@ -155,13 +235,15 @@ type Config struct {
 	MikanUsername string `toml:"mikan_username" json:"mikan_username"`
 	MikanPassword string `toml:"mikan_password" json:"mikan_password"`
 
-	HTTP     HTTPConfig     `toml:"http" json:"http"`
-	Player   PlayerConfig   `toml:"player" json:"player"`
-	Kazumi   KazumiConfig   `toml:"kazumi" json:"kazumi"`
-	Bangumi  BangumiConfig  `toml:"bangumi" json:"bangumi"`
-	WebDAV   WebDAVConfig   `toml:"webdav" json:"webdav"`
-	OpenList OpenListConfig `toml:"openlist" json:"openlist"`
-	Lang     string         `toml:"lang" json:"lang"`
+	HTTP           HTTPConfig           `toml:"http" json:"http"`
+	Player         PlayerConfig         `toml:"player" json:"player"`
+	Kazumi         KazumiConfig         `toml:"kazumi" json:"kazumi"`
+	KazumiDownload KazumiDownloadConfig `toml:"kazumi_download" json:"kazumi_download"`
+	Bangumi        BangumiConfig        `toml:"bangumi" json:"bangumi"`
+	WebDAV         WebDAVConfig         `toml:"webdav" json:"webdav"`
+	Sync           SyncConfig           `toml:"sync" json:"sync"`
+	OpenList       OpenListConfig       `toml:"openlist" json:"openlist"`
+	Lang           string               `toml:"lang" json:"lang"`
 
 	Aria2        Aria2Config        `toml:"aria2" json:"aria2"`
 	Transmission TransmissionConfig `toml:"transmission" json:"transmission"`
@@ -295,6 +377,11 @@ func defaultConfig() Config {
 			RulesMirror:         env("UANI_KAZUMI_RULES_MIRROR", "ghProxy"),
 			ImageAcceleration:   env("UANI_KAZUMI_IMAGE_ACCELERATION", "ech"),
 		},
+		KazumiDownload: KazumiDownloadConfig{
+			ParallelEpisodes: envInt("UANI_KAZUMI_DOWNLOAD_PARALLEL_EPISODES", DefaultKazumiParallelEpisodes),
+			ParallelSegments: envInt("UANI_KAZUMI_DOWNLOAD_PARALLEL_SEGMENTS", DefaultKazumiParallelSegments),
+			DownloadDanmaku:  envBool("UANI_KAZUMI_DOWNLOAD_DANMAKU", true),
+		},
 		Bangumi: BangumiConfig{
 			AccessToken: env("UANI_BANGUMI_ACCESS_TOKEN", ""),
 			Username:    env("UANI_BANGUMI_USERNAME", ""),
@@ -309,6 +396,9 @@ func defaultConfig() Config {
 			SyncCollectibles: envBool("UANI_WEBDAV_SYNC_COLLECTIBLES", true),
 			SyncHistory:      envBool("UANI_WEBDAV_SYNC_HISTORY", true),
 			SyncDirection:    env("UANI_WEBDAV_SYNC_DIRECTION", "download"),
+		},
+		Sync: SyncConfig{
+			FollowSource: env("UANI_SYNC_FOLLOW_SOURCE", FollowSyncBoth),
 		},
 		OpenList: OpenListConfig{
 			URL:       env("UANI_OPENLIST_URL", ""),
@@ -546,6 +636,9 @@ func Validate(c *Config) error {
 	default:
 		return fmt.Errorf("webdav.sync_direction should be upload or download")
 	}
+	if _, err := NormalizeFollowSyncSource(c.Sync.FollowSource); err != nil {
+		return err
+	}
 	if value := strings.TrimSpace(c.WebDAV.URL); value != "" {
 		u, err := url.Parse(value)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -569,6 +662,12 @@ func Validate(c *Config) error {
 	}
 	if !validAcceleration(c.Kazumi.ImageAcceleration, "direct", "ech", "mirror") {
 		return fmt.Errorf("kazumi.image_acceleration should be one of direct, ech, mirror")
+	}
+	if value := c.KazumiDownload.ParallelEpisodes; value != 0 && (value < 1 || value > 5) {
+		return fmt.Errorf("kazumi_download.parallel_episodes should be between 1 and 5")
+	}
+	if value := c.KazumiDownload.ParallelSegments; value != 0 && (value < 1 || value > 10) {
+		return fmt.Errorf("kazumi_download.parallel_segments should be between 1 and 10")
 	}
 	mirrors := append([]string{}, c.Kazumi.BangumiMirrors...)
 	if value := strings.TrimSpace(c.Kazumi.BangumiMirror); value != "" {

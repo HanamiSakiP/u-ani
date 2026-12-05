@@ -146,6 +146,58 @@ func TestMigrateLegacyWatchingSyncTypes(t *testing.T) {
 	}
 }
 
+func TestFollowSyncSourceNormalization(t *testing.T) {
+	tests := map[string]string{
+		"":               FollowSyncBoth,
+		"both":           FollowSyncBoth,
+		"all":            FollowSyncBoth,
+		"webdav":         FollowSyncWebDAV,
+		"dav":            FollowSyncWebDAV,
+		"bangumi":        FollowSyncBangumi,
+		"bgm":            FollowSyncBangumi,
+		"Bangumi+WebDAV": FollowSyncBoth,
+	}
+	for input, want := range tests {
+		got, err := NormalizeFollowSyncSource(input)
+		if err != nil {
+			t.Fatalf("NormalizeFollowSyncSource(%q): %v", input, err)
+		}
+		if got != want {
+			t.Errorf("NormalizeFollowSyncSource(%q) = %q, want %q", input, got, want)
+		}
+	}
+	if _, err := NormalizeFollowSyncSource("ftp"); err == nil {
+		t.Fatal("invalid source should be rejected")
+	}
+	if got := (SyncConfig{}).EffectiveFollowSource(); got != FollowSyncBoth {
+		t.Fatalf("empty EffectiveFollowSource = %q", got)
+	}
+	if got := (SyncConfig{FollowSource: "webdav"}).EffectiveFollowSource(); got != FollowSyncWebDAV {
+		t.Fatalf("EffectiveFollowSource = %q", got)
+	}
+}
+
+func TestKazumiDownloadEffectiveLimits(t *testing.T) {
+	tests := []struct {
+		config   KazumiDownloadConfig
+		episodes int
+		segments int
+	}{
+		{KazumiDownloadConfig{}, DefaultKazumiParallelEpisodes, DefaultKazumiParallelSegments},
+		{KazumiDownloadConfig{ParallelEpisodes: 2, ParallelSegments: 5}, 2, 5},
+		{KazumiDownloadConfig{ParallelEpisodes: 9, ParallelSegments: 99}, 5, 10},
+		{KazumiDownloadConfig{ParallelEpisodes: -1, ParallelSegments: -1}, DefaultKazumiParallelEpisodes, DefaultKazumiParallelSegments},
+	}
+	for _, test := range tests {
+		if got := test.config.EffectiveParallelEpisodes(); got != test.episodes {
+			t.Errorf("EffectiveParallelEpisodes(%#v) = %d, want %d", test.config, got, test.episodes)
+		}
+		if got := test.config.EffectiveParallelSegments(); got != test.segments {
+			t.Errorf("EffectiveParallelSegments(%#v) = %d, want %d", test.config, got, test.segments)
+		}
+	}
+}
+
 func TestMigrateBangumiMirrorsAddsNextDefault(t *testing.T) {
 	old := Cfg.Kazumi
 	defer func() { Cfg.Kazumi = old }()

@@ -74,19 +74,23 @@ func Add(name string, episode *int, seasonOverride *int, episodeOffset *int, dis
 	if err := ensureDB(); err != nil {
 		return Result{Status: "error", Message: err.Error()}
 	}
-	has, err := db.Conn.HasUpdating()
+	// Try the local calendar first. Fetching the upstream calendar can take
+	// several seconds, and a name that already exists locally needs no network.
+	bangumi, err := db.Conn.GetBangumiByNameContains(name)
 	if err != nil {
-		return Result{Status: "error", Message: err.Error()}
-	}
-	if !has {
-		if src, err := source.New(); err == nil {
-			if _, err := source.Fetch(src, false); err != nil {
-				logger.Warning("Failed to fetch bangumi calendar: %v", err)
+		has, hasErr := db.Conn.HasUpdating()
+		if hasErr != nil {
+			return Result{Status: "error", Message: hasErr.Error()}
+		}
+		if !has {
+			if src, srcErr := source.New(); srcErr == nil {
+				if _, fetchErr := source.Fetch(src, false); fetchErr != nil {
+					logger.Warning("Failed to fetch bangumi calendar: %v", fetchErr)
+				}
 			}
 		}
+		bangumi, err = db.Conn.GetBangumiByNameContains(name)
 	}
-
-	bangumi, err := db.Conn.GetBangumiByNameContains(name)
 	if err != nil {
 		return Result{Status: "error", Message: fmt.Sprintf("%s not found, please check the name", name)}
 	}
@@ -226,19 +230,26 @@ func addBgmSubject(subject *bgmtv.Subject, updateDay *string, episode *int, seas
 	if subject == nil {
 		return Result{Status: "error", Message: "bgm.tv subject is nil"}
 	}
-	has, err := db.Conn.HasUpdating()
-	if err != nil {
-		return Result{Status: "error", Message: err.Error()}
-	}
-	if !has {
-		if src, err := source.New(); err == nil {
-			if _, err := source.Fetch(src, false); err != nil {
-				logger.Warning("Failed to fetch bangumi calendar: %v", err)
+	// Prefer an existing local calendar entry: this keeps adding a bgm.tv
+	// subject instant when the source already knows it, instead of blocking on
+	// a full calendar download.
+	matched := findSourceBangumi(subject.SearchNames())
+	if matched == nil {
+		has, err := db.Conn.HasUpdating()
+		if err != nil {
+			return Result{Status: "error", Message: err.Error()}
+		}
+		if !has {
+			if src, err := source.New(); err == nil {
+				if _, err := source.Fetch(src, false); err != nil {
+					logger.Warning("Failed to fetch bangumi calendar: %v", err)
+				}
 			}
 		}
+		matched = findSourceBangumi(subject.SearchNames())
 	}
 
-	if matched := findSourceBangumi(subject.SearchNames()); matched != nil {
+	if matched != nil {
 		cover := subject.CoverURL()
 		if cover != "" && (matched.Cover == "" || isInvalidCover(matched.Cover)) {
 			if err := db.Conn.SetBangumiCover(matched.Name, cover); err == nil {
@@ -785,6 +796,11 @@ func isInvalidCover(cover string) bool {
 
 func coverNeedsDownload(cover string) bool {
 	if cover == "" || isInvalidCover(cover) {
+		return false
+	}
+	// Already-localized covers reference the web cover cache directly and have
+	// no remote URL left to download from.
+	if strings.HasPrefix(cover, "/covers/") || strings.HasPrefix(cover, "/api/image") {
 		return false
 	}
 	_, file := utils.ConvertCoverURLToPath(cover)

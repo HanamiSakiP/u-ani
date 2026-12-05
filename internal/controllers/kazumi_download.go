@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/HanamiSakiP/u-ani/internal/config"
+	"github.com/HanamiSakiP/u-ani/internal/danmaku"
 	"github.com/HanamiSakiP/u-ani/internal/db"
 	"github.com/HanamiSakiP/u-ani/internal/httpx"
 	"github.com/HanamiSakiP/u-ani/internal/kazumi"
@@ -49,6 +50,10 @@ type KazumiFile struct {
 	BangumiID   int    `json:"bangumi_id,omitempty"`
 	Episode     int    `json:"episode,omitempty"`
 	Cover       string `json:"cover,omitempty"`
+	// DanmakuCached marks episodes whose companion <episode>.danmaku.json is
+	// already present. DanmakuCount is the number of comments in that cache.
+	DanmakuCached bool `json:"danmaku_cached"`
+	DanmakuCount  int  `json:"danmaku_count,omitempty"`
 }
 
 var (
@@ -58,11 +63,53 @@ var (
 	// and a manual retry) cannot start the same episode at the same time and
 	// delete each other's in-progress files.
 	kazumiStartMu sync.Mutex
-	// kazumiDownloadSlots limits concurrent downloads. A 12-episode batch used
-	// to spawn 12 yt-dlp/ffmpeg processes at once, which frequently hit site
-	// rate limits and left half of the batch failed.
-	kazumiDownloadSlots = make(chan struct{}, 3)
+	// kazumiDownloadQueue limits concurrent episode downloads. The limit is
+	// read from kazumi_download.parallel_episodes whenever a slot is requested,
+	// so changing the setting affects queued tasks immediately. A 12-episode
+	// batch used to spawn 12 yt-dlp/ffmpeg processes at once, which frequently
+	// hit site rate limits and left half of the batch failed.
+	kazumiDownloadQueue kazumiDownloadGate
 )
+
+type kazumiDownloadGate struct {
+	mu      sync.Mutex
+	running int
+	wait    chan struct{}
+}
+
+func (g *kazumiDownloadGate) acquire(ctx context.Context) bool {
+	for {
+		limit := config.Cfg.KazumiDownload.EffectiveParallelEpisodes()
+		g.mu.Lock()
+		if g.running < limit {
+			g.running++
+			g.mu.Unlock()
+			return true
+		}
+		if g.wait == nil {
+			g.wait = make(chan struct{})
+		}
+		wait := g.wait
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-wait:
+		}
+	}
+}
+
+func (g *kazumiDownloadGate) release() {
+	g.mu.Lock()
+	if g.running > 0 {
+		g.running--
+	}
+	if g.wait != nil {
+		close(g.wait)
+		g.wait = nil
+	}
+	g.mu.Unlock()
+}
 
 // ErrKazumiAlreadyDownloaded is returned when a completed download is retried
 // without explicit confirmation. The Web UI asks the user before passing force.
@@ -363,7 +410,18 @@ func ListKazumiFiles() ([]KazumiFile, error) {
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Modified > out[j].Modified })
 	enrichKazumiFiles(out)
+	annotateKazumiDanmakuCache(out)
 	return out, nil
+}
+
+// annotateKazumiDanmakuCache attaches the cached danmaku state used by the
+// Web UI to show a clear "弹幕已缓存" marker and to offer the cache action.
+func annotateKazumiDanmakuCache(files []KazumiFile) {
+	for i := range files {
+		cached, count := KazumiDanmakuCacheStatus(files[i].Path, files[i].Episode)
+		files[i].DanmakuCached = cached
+		files[i].DanmakuCount = count
+	}
 }
 
 // enrichKazumiFiles adds the bangumi title, episode number and cover from
@@ -555,6 +613,9 @@ func DeleteKazumiFile(rel string) error {
 	if err := os.Remove(path); err != nil {
 		return err
 	}
+	// Remove the companion danmaku cache written by the downloader. The user
+	// may also have created it independently from the media file page.
+	_ = DeleteKazumiDanmakuCache(rel, episodeFromFileName(filepath.Base(path)))
 	for dir := filepath.Dir(path); strings.HasPrefix(dir, KazumiFilesDir()) && dir != KazumiFilesDir(); dir = filepath.Dir(dir) {
 		if err := os.Remove(dir); err != nil {
 			break
@@ -595,13 +656,11 @@ func runKazumiDownload(ctx context.Context, id int64, rule *kazumi.Rule, opts Ka
 		kazumiTaskMu.Unlock()
 		clearKazumiProgressHint(id)
 	}()
-	select {
-	case kazumiDownloadSlots <- struct{}{}:
-		defer func() { <-kazumiDownloadSlots }()
-	case <-ctx.Done():
+	if !kazumiDownloadQueue.acquire(ctx) {
 		markKazumiTaskCanceled(id)
 		return
 	}
+	defer kazumiDownloadQueue.release()
 	if ctx.Err() != nil {
 		markKazumiTaskCanceled(id)
 		return
@@ -722,6 +781,40 @@ func runKazumiDownload(ctx context.Context, id int64, rule *kazumi.Rule, opts Ka
 	task.Error = ""
 	task.Speed = 0
 	_ = db.Conn.SaveKazumiDownload(task)
+	if config.Cfg.KazumiDownload.DownloadDanmaku {
+		go cacheKazumiDanmaku(task.Name, task.BangumiID, dir, opts.Episode)
+	}
+}
+
+// cacheKazumiDanmaku writes <episode>.danmaku.json next to the downloaded
+// video. It mirrors Kazumi's "缓存弹幕" option: failures never affect the
+// download task, and the player falls back to the online API when no file is
+// available.
+func cacheKazumiDanmaku(name string, bangumiID int, dir string, episode int) {
+	if episode <= 0 || dir == "" {
+		return
+	}
+	if bangumiID <= 0 && db.Conn != nil {
+		if subjectID, err := db.Conn.GetSubjectIDByBangumiName(name); err == nil {
+			bangumiID = subjectID
+		}
+	}
+	if bangumiID <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client := danmaku.NewFromConfig()
+	entries, animeID, err := client.CommentsByBangumiEpisode(ctx, bangumiID, episode)
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	data, err := danmaku.MarshalCached(entries, animeID)
+	if err != nil {
+		return
+	}
+	target := filepath.Join(dir, fmt.Sprintf("%d.danmaku.json", episode))
+	_ = writeKazumiDanmakuCache(target, data)
 }
 
 func downloadKazumiInput(ctx context.Context, id int64, dir string, episode int, pageURL, input string, media bool, referer, ua, origin string) error {
@@ -778,7 +871,7 @@ func downloadKazumiInput(ctx context.Context, id int64, dir string, episode int,
 				"User-Agent": ua,
 				"Referer":    referer,
 				"Origin":     origin,
-			})
+			}, config.Cfg.KazumiDownload.EffectiveParallelSegments())
 			return err
 		}) {
 			return nil
@@ -820,7 +913,7 @@ func downloadWithYtDlp(ctx context.Context, id int64, outputBase, input, referer
 		"--progress", "--progress-template",
 		"download:uani-progress %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.speed)s %(progress.fragment_index)s %(progress.fragment_count)s",
 		"--retries", "5", "--fragment-retries", "10", "--retry-sleep", "1",
-		"--socket-timeout", "15", "--concurrent-fragments", "4",
+		"--socket-timeout", "15", "--concurrent-fragments", strconv.Itoa(config.Cfg.KazumiDownload.EffectiveParallelSegments()),
 		"--no-write-info-json", "--no-write-playlist-metafiles",
 		"--user-agent", ua,
 		"-o", outputBase + ".%(ext)s",

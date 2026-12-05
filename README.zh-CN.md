@@ -285,7 +285,7 @@ Bangumi 追番同步提供 `/api/admin/bangumi/token`（POST/DELETE）、`/api/a
 - 内置 HLS 下载器（m3u8 主/媒体播放列表、AES-128 加密分片、fMP4）；
 - 内置 HTTP 下载（mp4 直链）。
 
-同时支持常见 MacCMS `player_aaaa` 播放器配置、加密直链和 player.js 播放页解析；对 LMM 等使用 `vxdev` 播放器的站点，会复现其 `vxdev.php` 签名请求并直接取得真实 mp4/m3u8 地址，行为与 Kazumi 官网播放链路一致。对于 7sefun 这类 `player.js` 内嵌广告播放器的站点，会优先跟随解码后的真实播放页，避免把广告 mp4 当成正片。像 `atom.php?url=<编码后的 m3u8>` 这类播放器包装页会自动解出真实媒体地址，不再把 HTML 包装页交给下载器导致一直停在 0%。下载时会先写入临时文件，成功后才替换正式文件；网络失败会自动重试，同一集已有文件在重新下载失败时会保留原文件。任务列表会实时显示已下载大小、速度与百分比；`yt-dlp` 长时间没有产生任何数据时会自动切换到备用下载方式。下载失败的任务可以在「设置 → Kazumi 文件」中点击 **重试** 或 **删除**；已完成的任务点击重试会先弹出确认，确认后才重新下载。下载成功后会自动清理同一集遗留的失败缓存/临时文件，并在安装了 `ffmpeg` 时把 TS/MKV 等浏览器不易播放的容器转封装为 MP4。
+同时支持常见 MacCMS `player_aaaa` 播放器配置、加密直链和 player.js 播放页解析；对 LMM 等使用 `vxdev` 播放器的站点，会复现其 `vxdev.php` 签名请求并直接取得真实 mp4/m3u8 地址，行为与 Kazumi 官网播放链路一致。对于 7sefun 这类 `player.js` 内嵌广告播放器的站点，会优先跟随解码后的真实播放页，避免把广告 mp4 当成正片。像 `atom.php?url=<编码后的 m3u8>` 这类播放器包装页会自动解出真实媒体地址，不再把 HTML 包装页交给下载器导致一直停在 0%。下载时会先写入临时文件，成功后才替换正式文件；网络失败会自动重试，同一集已有文件在重新下载失败时会保留原文件。任务列表会实时显示已下载大小、速度与百分比；`yt-dlp` 长时间没有产生任何数据时会自动切换到备用下载方式。下载失败的任务可以在「设置 → Kazumi 文件」中点击 **重试** 或 **删除**；已完成的任务点击重试会先弹出确认，确认后才重新下载。下载成功后会自动清理同一集遗留的失败缓存/临时文件，并在安装了 `ffmpeg` 时把 TS/MKV 等浏览器不易播放的容器转封装为 MP4。「设置 → Kazumi 文件 → 下载设置」提供与 Kazumi 类似的两个并发滑杆（同时下载集数 1–5、分片并发数 1–10）和「缓存弹幕」开关；开启后每集下载完成会同时把弹幕写入同目录的 `<集数>.danmaku.json`，本地 / 离线播放会优先读取该缓存，弹幕获取失败不会影响视频任务。弹幕也可以单独缓存：「媒体文件」每集旁的 **缓存弹幕 / 更新弹幕** 按钮或播放器弹幕面板的 **缓存到本地** 可在不重新下载视频的情况下获取弹幕；已缓存剧集会显示醒目的「● 弹幕已缓存」标记与条数。
 
 `giriGiriLove` 使用 API 规则，不包含验证码配置；此前搜索失败是因为 API 搜索返回的 `vod_id` 被错误拼接成 URL，现已修复，并增加了网络重试。对于确实启用了 WebView 验证码的规则，程序会明确提示需要验证码/登录 Cookie。
 
@@ -315,7 +315,7 @@ uani kazumi download --rule AGE --name "葬送的芙莉莲" -e 1 --source "https
 
 - **追番**：参考 KazumiWeb 的收藏页：顶部分类标签（全部 / 在看 / 想看 / 看过 / 搁置 / 抛弃 / 已缓存）与数量统计、即时搜索（支持别名和多关键词）、排序（最近更新 / 番剧名称 / 集数进度 / 已缓存集数）、卡片 / 列表布局切换，并可在列表或卡片上直接修改 Bangumi 追番状态；顶部新增 **同步** 按钮，会依次执行已配置的 WebDAV 同步与 Bangumi 追番同步并刷新列表；列表显示更新日、记录集数和已缓存集数，点击 **开始观看** 直接播放本地剧集（默认第 1 集，缺集时播放缓存中最小集数，有历史记录时续上上次进度），不再先搜索在线来源；**已缓存** 只显示 Kazumi 文件中确实有已完成视频的番剧；支持更新检查、添加 / 删除订阅、**更新追番完整信息**（概述 / 角色 / 关联 / 制作人员 / 吐槽文字缓存，图片仅缓存封面、角色和关联）、**追番信息本地导入 / 导出**（可选择仅 JSON，或导出含已缓存封面和番剧文字信息的 ZIP；导入时自动识别 JSON / ZIP）、**下载库导入 / 导出**（导出为 ZIP 压缩包，内含真实视频文件、已缓存封面和番剧信息；导入时会补全缺失的已下载追番条目）、**缓存本地导出 / 导入**（番剧详情与吐槽文字，以及时间表 / 推荐缓存；不修改追番、订阅和已下载文件）；
 - **历史记录**：位于 **设置 → 历史记录**，参考 Kazumi 的历史页，按最近观看时间展示在线与缓存记录：封面、番剧名、集数、观看进度 / 已看完、来源与时间；支持按番剧名 / 集名 / 来源即时搜索、在线 / 缓存筛选、继续观看（在线会重新解析原规则并定位到原线路与集数，缓存会直接打开本地文件）、删除单条记录与清空全部，追番和推荐页顶部的历史图标可直接跳转；播放器会自动记录进度并在再次打开同一集时定位到上次位置。启用 WebDAV 并勾选「同步观看历史」后，进度会在暂停 / 停止播放后自动合并到 `/kazumiSync/uani-history.json`，删除和清空也会通过墓碑记录同步到其他设备；
-- **放送日历**：按星期展示当季番剧；
+- **放送日历**：按星期展示当季已订阅番剧，取消订阅后会从日历中移除；
 - **时间表**：Bangumi 当季番剧放送时间表，可按星期切换，点击卡片查看详情；切换星期直接使用本地缓存；支持时间表 / 推荐缓存的单独 **导出 / 导入**（ZIP 压缩包，含已缓存封面和番剧文字信息）；
 - **推荐**：与原版一致的「热门番组 + 日常 / 原创 / 校园 / 搞笑 / 奇幻 / 百合 / 恋爱 / 悬疑 / 热血 / 后宫 / 机战 / 轻改 / 偶像 / 治愈 / 异世界」分类；搜索会查询 Bangumi 全站，返回后立即预加载结果封面，在线搜索不可用时回退本地时间表匹配并提示；**更新缓存**会同时预取所有分类，进入推荐页也会后台预热其余分类，之后切换分类无需等待网络；封面统一走图片代理并自动在加速模式与镜像之间快速切换；
 - **番剧搜索**：参考 KazumiWeb 的搜索页：固定在顶部的圆角搜索框、按条件查找入口与最近搜索记录；筛选面板支持排序方式（热度 / 排名 / 评分 / 匹配）、题材标签（含自定义标签）、放送季度或自定义日期、放送星期、评分与排名区间，以及「隐藏看过 / 抛弃」的本地过滤；结果以封面网格展示评分与年份，支持分页加载并可直接打开番剧详情；
@@ -395,6 +395,21 @@ enabled = true
 sync_collectibles = true
 sync_history = true      # 观看历史同步；默认开启
 ```
+
+### 追番同步来源
+
+追番页面右上角的「同步」可以在 **WebDAV + Bangumi**、**仅 WebDAV**、**仅 Bangumi** 之间切换，选择会保存到配置：
+
+```toml
+[sync]
+follow_source = "both"   # both / webdav / bangumi
+```
+
+- `both`：先同步 WebDAV 收藏状态，再从 Bangumi 导入追番（默认，兼容旧行为）
+- `webdav`：只同步 WebDAV 收藏状态 / 观看历史
+- `bangumi`：只从 Bangumi 导入追番
+
+设置 `bangumi.sync_enabled = true` 时，`uani update` 的 Bangumi 自动同步也遵循这个选择；来源不含 Bangumi 时不会自动导入 Bangumi 收藏。相关 API：`GET/PATCH /api/admin/sync/follows`。
 
 ### Bangumi 镜像
 
@@ -499,6 +514,7 @@ uani cover
 - 番剧详情 API：`/api/kazumi/lookup`、`/api/kazumi/subject/<id>/{characters|staff|relations|comments|episodes|episode-comments}`
 - 观看历史 API：`GET /api/history`（`?sync=1` 先从 WebDAV 合并）、`GET /api/history/progress?kind=&subject_id=&name=&episode=&source=`、`POST /api/history`、`DELETE /api/history?all=1`、`DELETE /api/history?kind=&subject_id=&name=&source=`
 - 弹幕 API：`/api/danmaku?bangumiId=<id>&episode=<n>`（按 Bangumi ID 自动匹配）、`/api/danmaku/search`、`/api/danmaku/episodes`、`/api/danmaku/episode`（弹幕源手动切换）
+- 弹幕缓存 API：`POST /api/admin/kazumi/danmaku/cache`（JSON：`path` / `bangumi_id` / `episode` / `name`）、`DELETE /api/admin/kazumi/danmaku/cache?path=&episode=`（单独缓存 / 删除弹幕，不需要重新下载视频）
 - 收藏状态 API：`GET /api/admin/bangumi/collection/<id>`、`POST /api/admin/bangumi/collection`、`POST /api/admin/bangumi/link`
 - 缓存导入 / 导出 API：`GET /api/admin/cache/export`、`POST /api/admin/cache/import`（别名：`/api/admin/bangumi/cache/{export|import}`、`/api/admin/kazumi/cache/{export|import}`）
 - 下载库导入 / 导出 API：`GET /api/admin/kazumi/downloads/export`、`POST /api/admin/kazumi/downloads/import`（ZIP：真实视频文件 + 已缓存封面 + 番剧信息 + 下载记录）
@@ -568,6 +584,11 @@ bangumi_mirror = "https://next.bangumi.lat"   # 当前使用的 Bangumi 镜像�
 bangumi_mirrors = ["https://next.bangumi.lat", "https://api.kazumi.fyi", "https://api.bgmapi.com"]
 rules_mirror = "ghProxy"             # ghProxy / ghfast / gitcode / direct
 image_acceleration = "ech"           # direct / ech / mirror
+
+[kazumi_download]
+parallel_episodes = 3                # 同时下载集数（1–5），参考 Kazumi「同时下载集数」
+parallel_segments = 4                # 每集分片并发数（1–10），参考 Kazumi「分片并发数」
+download_danmaku = true              # 下载完成后同时缓存 <集数>.danmaku.json，离线也能加载弹幕
 
 [bangumi]
 access_token = ""                    # Bangumi 个人令牌，uani sync login 会写入

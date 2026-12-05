@@ -285,7 +285,7 @@ Downloaders are selected automatically in the following order, with automatic fa
 - The built-in HLS downloader (m3u8 master/media playlists, AES-128 encrypted segments, fMP4);
 - The built-in HTTP downloader (direct mp4 URLs).
 
-It also supports common MacCMS `player_aaaa` player configurations, encrypted direct URLs, and player.js playback-page parsing. For sites that use the `vxdev` player, such as LMM, it reproduces the signed `vxdev.php` request and obtains the real mp4/m3u8 URL directly, matching the official Kazumi playback flow. For sites with `player.js` embedded ad players, such as 7sefun, it prefers the decoded real playback page so an ad mp4 is not treated as the main content. Player wrapper pages such as `atom.php?url=<encoded m3u8>` automatically resolve the real media URL instead of handing the HTML wrapper to the downloader and stalling at 0%. Downloads are written to a temporary file first and replace the final file only after success; network failures retry automatically, and when re-downloading an episode fails, the existing file is preserved. The task list shows downloaded size, speed, and percentage in real time; when `yt-dlp` produces no data for a long time, the program automatically switches to a backup download method. Failed tasks can be retried or deleted in "Settings → Kazumi Files"; retrying a completed task asks for confirmation before downloading again. After a successful download, leftover failed cache/temporary files for the same episode are cleaned up automatically, and when `ffmpeg` is installed, containers that browsers handle poorly, such as TS/MKV, are remuxed to MP4.
+It also supports common MacCMS `player_aaaa` player configurations, encrypted direct URLs, and player.js playback-page parsing. For sites that use the `vxdev` player, such as LMM, it reproduces the signed `vxdev.php` request and obtains the real mp4/m3u8 URL directly, matching the official Kazumi playback flow. For sites with `player.js` embedded ad players, such as 7sefun, it prefers the decoded real playback page so an ad mp4 is not treated as the main content. Player wrapper pages such as `atom.php?url=<encoded m3u8>` automatically resolve the real media URL instead of handing the HTML wrapper to the downloader and stalling at 0%. Downloads are written to a temporary file first and replace the final file only after success; network failures retry automatically, and when re-downloading an episode fails, the existing file is preserved. The task list shows downloaded size, speed, and percentage in real time; when `yt-dlp` produces no data for a long time, the program automatically switches to a backup download method. Failed tasks can be retried or deleted in "Settings → Kazumi Files"; retrying a completed task asks for confirmation before downloading again. After a successful download, leftover failed cache/temporary files for the same episode are cleaned up automatically, and when `ffmpeg` is installed, containers that browsers handle poorly, such as TS/MKV, are remuxed to MP4. **Settings → Kazumi Files → Download settings** exposes two Kazumi-style concurrency sliders (simultaneous episodes 1–5 and fragments per episode 1–10) plus a **Cache danmaku** switch. When enabled, each completed episode also writes its danmaku to `<episode>.danmaku.json` in the same directory; local / offline playback prefers that cache, and a danmaku fetch failure never affects the video task. Danmaku can also be cached independently: the **Cache danmaku / Update danmaku** button next to each episode in **Media files**, or **Cache locally** in the player's danmaku panel, fetches danmaku without re-downloading the video. Cached episodes show a prominent "● Danmaku cached" badge with the comment count.
 
 `giriGiriLove` uses an API rule and does not include a captcha configuration; its earlier search failure was caused by the `vod_id` returned by the API search being incorrectly concatenated into a URL, which has been fixed, and network retries have been added. For rules that genuinely use WebView captchas, the program explicitly reports that a captcha/login cookie is required.
 
@@ -315,7 +315,7 @@ The frontend has been rewritten as a lightweight single-page application built i
 
 - **Subscriptions**: modeled after KazumiWeb's collection page: top category tabs (All / Watching / Wish / Watched / On Hold / Dropped / Cached) with counts, instant search (supports aliases and multiple keywords), sorting (recently updated / anime title / episode progress / cached episode count), and card / list layout switching. Bangumi subscription status can be changed directly from the list or a card. A **Sync** button at the top runs the configured WebDAV sync and Bangumi subscription sync in sequence and refreshes the list. The list shows the update day, recorded episode, and cached episode count; clicking **Start watching** plays local episodes directly (episode 1 by default, the lowest cached episode when it is missing, and resumes the last position when history exists) instead of searching online sources first. **Cached** only shows anime that actually have completed videos in Kazumi files. It also supports update checks, adding / removing subscriptions, **updating full subscription information** (overview / characters / relations / staff / comment text caches, while images are cached only for covers, characters, and relations), **local subscription import / export** (JSON only, or a ZIP containing cached covers and anime text information; imports recognize JSON / ZIP automatically), **download library import / export** (a ZIP containing real video files, cached covers, and anime information; importing fills in missing downloaded subscription entries), and **local cache export / import** (anime details and comment text plus timeline / recommendation caches; does not modify subscriptions, follows, or downloaded files);
 - **History**: lives under **Settings → History** and is modeled after Kazumi's history page, showing online and cached records by most recent viewing time: cover, anime title, episode, watch progress / finished, source, and time. It supports instant search by anime title / episode title / source, online / cached filtering, continue watching (online records re-resolve the original rule and jump to the original route and episode; cached records open the local file directly), deleting a single record, and clearing everything. The history icon at the top of the Subscriptions and Recommendations pages jumps straight to it. The player records progress automatically and seeks to the previous position when the same episode is opened again. With WebDAV enabled and "Sync watch history" checked, progress is merged into `/kazumiSync/uani-history.json` after pause / stop, and deletions and clears are propagated to other devices through tombstone records;
-- **Airing calendar**: shows the current season's anime by weekday;
+- **Airing calendar**: shows the current season's subscribed anime by weekday; unsubscribed anime is removed from the calendar;
 - **Timeline**: Bangumi's current-season airing schedule, switchable by weekday, with clickable cards for details; switching weekdays uses the local cache directly. Timeline / recommendation caches can be **exported / imported** separately (ZIP containing cached covers and anime text information);
 - **Recommendations**: the same categories as the original ("popular anime" plus daily / original / school / comedy / fantasy / yuri / romance / mystery / action / harem / mecha / light novel adaptation / idol / healing / isekai); searches query the entire Bangumi site and preload result covers immediately after they are returned; when online search is unavailable, it falls back to local timeline matching and shows a notice. **Update cache** prefetches all categories, and entering the recommendations page also warms the remaining categories in the background, so switching categories later requires no network wait. Covers all go through the image proxy and quickly switch between acceleration modes and mirrors;
 - **Anime search**: modeled after KazumiWeb's search page: a rounded search box fixed at the top, a conditional search entry point, and recent search history. The filter panel supports sorting (heat / rank / score / match), genre tags (including custom tags), airing season or a custom date range, airing weekday, score and rank ranges, and local filters for "hide watched / dropped". Results are shown in a cover grid with scores and years, support paginated loading, and open anime details directly;
@@ -395,6 +395,21 @@ enabled = true
 sync_collectibles = true
 sync_history = true      # Watch history sync; enabled by default
 ```
+
+### Follow sync source
+
+The **Sync** button on the subscriptions page can use **WebDAV + Bangumi**, **WebDAV only**, or **Bangumi only**. The choice is persisted in the config:
+
+```toml
+[sync]
+follow_source = "both"   # both / webdav / bangumi
+```
+
+- `both`: sync WebDAV collectibles first, then import Bangumi follows (the default, matching previous behaviour)
+- `webdav`: only sync WebDAV collection status / watch history
+- `bangumi`: only import follows from Bangumi
+
+When `bangumi.sync_enabled = true`, the automatic Bangumi sync before `uani update` follows the same choice; Bangumi collections are not imported when the source does not include Bangumi. API: `GET/PATCH /api/admin/sync/follows`.
 
 ### Bangumi mirrors
 
@@ -498,6 +513,7 @@ Covers are stored in `cache_path/covers/` and accessed by the Web frontend throu
 - Anime detail API: `/api/kazumi/lookup`, `/api/kazumi/subject/<id>/{characters|staff|relations|comments|episodes|episode-comments}`
 - Watch history API: `GET /api/history` (`?sync=1` merges from WebDAV first), `GET /api/history/progress?kind=&subject_id=&name=&episode=&source=`, `POST /api/history`, `DELETE /api/history?all=1`, `DELETE /api/history?kind=&subject_id=&name=&source=`
 - Danmaku API: `/api/danmaku?bangumiId=<id>&episode=<n>` (matched automatically by Bangumi ID), `/api/danmaku/search`, `/api/danmaku/episodes`, `/api/danmaku/episode` (manual danmaku source switching)
+- Danmaku cache API: `POST /api/admin/kazumi/danmaku/cache` (JSON: `path` / `bangumi_id` / `episode` / `name`), `DELETE /api/admin/kazumi/danmaku/cache?path=&episode=` (cache or remove danmaku independently without re-downloading the video)
 - Collection status API: `GET /api/admin/bangumi/collection/<id>`, `POST /api/admin/bangumi/collection`, `POST /api/admin/bangumi/link`
 - Cache import / export API: `GET /api/admin/cache/export`, `POST /api/admin/cache/import` (aliases: `/api/admin/bangumi/cache/{export|import}`, `/api/admin/kazumi/cache/{export|import}`)
 - Download library import / export API: `GET /api/admin/kazumi/downloads/export`, `POST /api/admin/kazumi/downloads/import` (ZIP: real video files + cached covers + anime information + download records)
@@ -567,6 +583,11 @@ bangumi_mirror = "https://next.bangumi.lat"   # Current Bangumi mirror (p1 defau
 bangumi_mirrors = ["https://next.bangumi.lat", "https://api.kazumi.fyi", "https://api.bgmapi.com"]
 rules_mirror = "ghProxy"             # ghProxy / ghfast / gitcode / direct
 image_acceleration = "ech"           # direct / ech / mirror
+
+[kazumi_download]
+parallel_episodes = 3                # Simultaneous episode downloads (1–5), Kazumi-style
+parallel_segments = 4                # Fragments per episode (1–10), Kazumi-style
+download_danmaku = true              # Cache <episode>.danmaku.json after download for offline playback
 
 [bangumi]
 access_token = ""                    # Bangumi personal token; written by uani sync login

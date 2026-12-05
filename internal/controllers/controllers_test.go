@@ -110,6 +110,53 @@ func TestAddExplicitDisplayNameSkipsAutoNormalization(t *testing.T) {
 
 func strPtr(v string) *string { return &v }
 
+func TestAddLocalSubscriptionMatchesSourceAliases(t *testing.T) {
+	setupControllersDB(t)
+	addBangumi(t, model.WebsiteBangumi{ID: "frieren", Name: "葬送のフリーレン", UpdateDay: "Fri"})
+
+	name, err := AddLocalSubscription("葬送的芙莉莲", 4242, "https://example.com/frieren.jpg", "Fri", "葬送的芙莉莲", "葬送のフリーレン", "Frieren")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name != "葬送のフリーレン" {
+		t.Fatalf("local name = %q, want source bangumi", name)
+	}
+	if _, err := db.Conn.GetFollowed(name); err != nil {
+		t.Fatalf("source bangumi was not followed: %v", err)
+	}
+	if _, err := db.Conn.GetManualBangumi(name); err == nil {
+		t.Fatal("a source match should not be stored as a manual subscription")
+	}
+}
+
+func TestAddLocalSubscriptionStoresManualAliases(t *testing.T) {
+	setupControllersDB(t)
+
+	name, err := AddLocalSubscription("葬送的芙莉莲", 999, "https://example.com/frieren.jpg", "Fri", "葬送的芙莉莲", "葬送のフリーレン", "Frieren")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name != "葬送的芙莉莲" {
+		t.Fatalf("local name = %q", name)
+	}
+	manual, err := db.Conn.GetManualBangumi(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manual.Provider != "bgmtv" || manual.ProviderID != "999" {
+		t.Fatalf("unexpected manual mapping: %#v", manual)
+	}
+	found := false
+	for _, alias := range manual.SearchNames {
+		if alias == "Frieren" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("aliases were not stored: %#v", manual.SearchNames)
+	}
+}
+
 func TestAddFromBgmTVMatchesSourceBangumi(t *testing.T) {
 	setupControllersDB(t)
 	addBangumi(t, model.WebsiteBangumi{ID: "haruhi", Name: "凉宫春日的忧郁", UpdateDay: "Sun"})

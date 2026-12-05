@@ -225,3 +225,40 @@ func adminBangumiImport(w http.ResponseWriter, r *http.Request) {
 	controllers.RepairKazumiDownloadLinks()
 	writeJSON(w, http.StatusOK, map[string]any{"result": result, "message": controllers.FollowExportMessage(result)})
 }
+
+type followSyncPatch struct {
+	Source       *string `json:"source"`
+	FollowSource *string `json:"follow_source"`
+}
+
+// adminFollowSyncSettings exposes the WebDAV/Bangumi choice used by the 追番
+// sync button and by automatic Bangumi sync before update.
+func adminFollowSyncSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, controllers.FollowSyncStatus())
+	case http.MethodPatch:
+		var body followSyncPatch
+		if r.ContentLength != 0 {
+			if err := decodeBody(r, &body); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		source := body.Source
+		if source == nil {
+			source = body.FollowSource
+		}
+		if source == nil {
+			writeError(w, http.StatusBadRequest, "source is required")
+			return
+		}
+		if err := controllers.ConfigureFollowSyncSource(*source); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, controllers.FollowSyncStatus())
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+	}
+}

@@ -3,6 +3,7 @@
 package danmaku
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -266,6 +267,65 @@ func convertComments(items []rawComment) []Entry {
 		})
 	}
 	return out
+}
+
+// CachedDanmaku matches the danmaku.json format written by Kazumi downloads.
+// Keeping the same shape lets existing Kazumi downloads be read by uani and
+// makes uani's cache reusable by Kazumi-compatible tools.
+type CachedDanmaku struct {
+	DanDanBangumiID int64         `json:"danDanBangumiID"`
+	Danmakus        []CachedEntry `json:"danmakus"`
+}
+
+// CachedEntry is one Kazumi-style danmaku record ("m" message, "p" params).
+type CachedEntry struct {
+	M string `json:"m"`
+	P string `json:"p"`
+}
+
+// MarshalCached serializes comments into Kazumi's cached danmaku format.
+func MarshalCached(entries []Entry, animeID int64) ([]byte, error) {
+	payload := CachedDanmaku{
+		DanDanBangumiID: animeID,
+		Danmakus:        make([]CachedEntry, 0, len(entries)),
+	}
+	for _, item := range entries {
+		timeValue := strconv.FormatFloat(item.Time, 'f', -1, 64)
+		payload.Danmakus = append(payload.Danmakus, CachedEntry{
+			M: item.Message,
+			P: fmt.Sprintf("%s,%d,%d,%s", timeValue, item.Type, item.Color, item.Source),
+		})
+	}
+	return json.Marshal(payload)
+}
+
+// ParseCached reads both the current wrapper format and the legacy plain
+// array format used by older Kazumi versions.
+func ParseCached(data []byte) ([]Entry, int64, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return []Entry{}, 0, nil
+	}
+	if trimmed[0] == '[' {
+		var items []CachedEntry
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return nil, 0, err
+		}
+		return cachedEntriesToEntries(items), 0, nil
+	}
+	var payload CachedDanmaku
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return nil, 0, err
+	}
+	return cachedEntriesToEntries(payload.Danmakus), payload.DanDanBangumiID, nil
+}
+
+func cachedEntriesToEntries(items []CachedEntry) []Entry {
+	raw := make([]rawComment, 0, len(items))
+	for _, item := range items {
+		raw = append(raw, rawComment{P: item.P, M: item.M})
+	}
+	return convertComments(raw)
 }
 
 func (c *Client) get(ctx context.Context, path string, query url.Values, out any) error {

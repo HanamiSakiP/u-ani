@@ -861,12 +861,13 @@ func adminBangumiCollection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		SubjectID   int    `json:"subject_id"`
-		Type        int    `json:"type"`
-		Name        string `json:"name"`
-		Cover       string `json:"cover"`
-		UpdateDay   string `json:"update_day"`
-		DisplayName string `json:"display_name"`
+		SubjectID   int      `json:"subject_id"`
+		Type        int      `json:"type"`
+		Name        string   `json:"name"`
+		Cover       string   `json:"cover"`
+		UpdateDay   string   `json:"update_day"`
+		DisplayName string   `json:"display_name"`
+		Aliases     []string `json:"aliases"`
 	}
 	if err := decodeBody(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -876,6 +877,9 @@ func adminBangumiCollection(w http.ResponseWriter, r *http.Request) {
 	if body.Type == 0 {
 		body.Type = bgmtv.CollectionWatching
 	}
+	// Persist the local collection state (and queue any remote Bangumi write in
+	// the background) before creating the subscription. The Web UI treats this
+	// as a local action and must not wait for the network.
 	if err := controllers.SetBangumiCollection(body.SubjectID, body.Type); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -883,7 +887,7 @@ func adminBangumiCollection(w http.ResponseWriter, r *http.Request) {
 	localName := strings.TrimSpace(body.Name)
 	addError := ""
 	if localName != "" {
-		name, err := controllers.AddLocalSubscription(localName, body.SubjectID, body.Cover, body.UpdateDay, body.DisplayName)
+		name, err := controllers.AddLocalSubscription(localName, body.SubjectID, body.Cover, body.UpdateDay, body.DisplayName, body.Aliases...)
 		if err != nil {
 			addError = err.Error()
 		} else {

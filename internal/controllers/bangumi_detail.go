@@ -16,11 +16,58 @@ import (
 	"github.com/HanamiSakiP/u-ani/internal/source"
 )
 
-var collectionSyncLocks sync.Map
+type collectionSyncState struct {
+	mu      sync.Mutex
+	running bool
+	pending bool
+	target  string
+	token   string
+	typ     int
+}
 
-func collectionSyncLock(subjectID int) *sync.Mutex {
-	value, _ := collectionSyncLocks.LoadOrStore(subjectID, &sync.Mutex{})
-	return value.(*sync.Mutex)
+var collectionSyncStates sync.Map
+
+// enqueueCollectionSync schedules a remote collection write without blocking
+// the caller. Updates for the same subject are coalesced: if several status
+// switches happen while a request is in flight, only the latest one is sent
+// afterwards. This keeps rapid clicks from arriving out of order at Bangumi.
+func enqueueCollectionSync(subjectID int, target, token string, collectionType int) {
+	value, _ := collectionSyncStates.LoadOrStore(subjectID, &collectionSyncState{})
+	state := value.(*collectionSyncState)
+	state.mu.Lock()
+	state.target = target
+	state.token = token
+	state.typ = collectionType
+	state.pending = true
+	if state.running {
+		state.mu.Unlock()
+		return
+	}
+	state.running = true
+	state.mu.Unlock()
+
+	go func() {
+		for {
+			state.mu.Lock()
+			if !state.pending {
+				state.running = false
+				state.mu.Unlock()
+				return
+			}
+			target, token, collectionType := state.target, state.token, state.typ
+			state.pending = false
+			state.mu.Unlock()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
+			err := bgmtv.UpdateCollectionTargetContext(ctx, target, token, collectionType)
+			cancel()
+			if err != nil {
+				// Local state is already saved; report the remote failure in the
+				// log instead of rejecting the user's action.
+				logger.Warning("Bangumi collection sync failed for subject %d: %v", subjectID, err)
+			}
+		}
+	}()
 }
 
 // SetBangumiCollection changes the user's Bangumi collection type for a
@@ -28,8 +75,8 @@ func collectionSyncLock(subjectID int) *sync.Mutex {
 // 3 watching, 4 on hold, 5 dropped.
 //
 // The local cache is written first and is the source of truth for the Web UI.
-// The remote update is then attempted with a short timeout so a slow mirror or
-// a missing token can never make the status switch fail or hang.
+// The remote update is queued in the background with a short timeout so a slow
+// mirror or a missing token can never make the status switch fail or hang.
 func SetBangumiCollection(subjectID, collectionType int) error {
 	if subjectID <= 0 {
 		return fmt.Errorf("invalid Bangumi subject id %d", subjectID)
@@ -47,25 +94,16 @@ func SetBangumiCollection(subjectID, collectionType int) error {
 	if token == "" {
 		return nil
 	}
-	// Serialize remote updates per subject so rapid status switches cannot
-	// arrive out of order at Bangumi. The local cache above is already final.
-	lock := collectionSyncLock(subjectID)
-	lock.Lock()
-	defer lock.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
-	defer cancel()
-	if err := bgmtv.UpdateCollectionContext(ctx, subjectID, token, collectionType); err != nil {
-		// Local state is already saved; report the remote failure in the log
-		// instead of rejecting the user's action.
-		logger.Warning("Bangumi collection sync failed for subject %d: %v", subjectID, err)
-	}
+	// Resolve the mirror/acceleration target now, on the request goroutine, so
+	// the background worker never reads mutable global configuration.
+	enqueueCollectionSync(subjectID, bgmtv.CollectionTarget(subjectID), token, collectionType)
 	return nil
 }
 
 // AddLocalSubscription creates or reactivates a local subscription for a
 // Bangumi subject without any network request. It keeps the collection switch
 // responsive and makes the new entry appear immediately in 追番.
-func AddLocalSubscription(name string, subjectID int, cover, updateDay, displayName string) (string, error) {
+func AddLocalSubscription(name string, subjectID int, cover, updateDay, displayName string, aliases ...string) (string, error) {
 	if subjectID <= 0 {
 		return "", fmt.Errorf("invalid Bangumi subject id %d", subjectID)
 	}
@@ -77,20 +115,28 @@ func AddLocalSubscription(name string, subjectID int, cover, updateDay, displayN
 	}
 	name = strings.TrimSpace(name)
 	displayName = strings.TrimSpace(displayName)
-	if name == "" {
-		name = displayName
+	// 时间表/推荐里的封面在缓存后是 /covers/... 本地路径。数据库保存封面缓存
+	// key（去掉 /covers/ 前缀）而不是本地 URL，追番列表才能通过
+	// localCoverPath 重新解析到已缓存的封面文件。
+	cover = downloadCoverField(cover)
+	searchNames := uniqueNonEmptyNames(append([]string{name, displayName}, aliases...)...)
+	if name == "" && len(searchNames) > 0 {
+		name = searchNames[0]
 	}
 	if name == "" {
 		return "", fmt.Errorf("bangumi name is required")
 	}
 	localName := name
 	var existingBangumi *db.Bangumi
+	manual := true
 	if value, err := db.Conn.GetBangumiByName(name); err == nil && value.Name != "" {
 		existingBangumi = value
 		localName = value.Name
-	} else if matched := findSourceBangumi([]string{name, displayName}); matched != nil {
+		manual = strings.HasPrefix(value.ID, "bgmtv:")
+	} else if matched := findSourceBangumi(searchNames); matched != nil {
 		existingBangumi = matched
 		localName = matched.Name
+		manual = strings.HasPrefix(matched.ID, "bgmtv:")
 	}
 	if existingBangumi == nil {
 		if strings.TrimSpace(updateDay) == "" {
@@ -155,25 +201,37 @@ func AddLocalSubscription(name string, subjectID int, cover, updateDay, displayN
 	if err := db.Conn.SaveFollowed(followed); err != nil {
 		return "", err
 	}
-	aliases := []string{localName}
-	for _, value := range []string{name, displayName} {
-		value = strings.TrimSpace(value)
-		if value != "" {
-			aliases = append(aliases, value)
-		}
+	if manual {
+		aliases = uniqueNonEmptyNames(append(searchNames, localName)...)
+		_ = db.Conn.SaveManualBangumi(&db.ManualBangumi{
+			BangumiName: localName,
+			Provider:    "bgmtv",
+			ProviderID:  fmt.Sprint(subjectID),
+			SearchNames: aliases,
+			UpdatedTime: time.Now().Unix(),
+		})
 	}
-	_ = db.Conn.SaveManualBangumi(&db.ManualBangumi{
-		BangumiName: localName,
-		Provider:    "bgmtv",
-		ProviderID:  fmt.Sprint(subjectID),
-		SearchNames: aliases,
-		UpdatedTime: time.Now().Unix(),
-	})
 	_ = db.Conn.SaveBangumiLink(localName, subjectID)
 	if value, err := db.Conn.GetBangumiCollection(subjectID); err != nil || value <= 0 {
 		_ = db.Conn.SaveBangumiCollection(subjectID, bgmtv.CollectionWatching)
 	}
 	return localName, nil
+}
+
+// uniqueNonEmptyNames trims and de-duplicates search names while preserving
+// the caller's priority order. Empty aliases are ignored.
+func uniqueNonEmptyNames(values ...string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	return out
 }
 
 // GetBangumiCollection returns the cached collection type, falling back to the

@@ -1370,6 +1370,52 @@ textarea {
 .settings-detail .panel { margin: 0; }
 .settings-detail .panel + .panel { margin-top: 0; }
 
+/* Settings: larger, more comfortable scale for the whole page */
+.settings-layout {
+  grid-template-columns: 320px minmax(0, 1fr);
+  gap: 22px;
+  font-size: 16px;
+}
+.settings-nav {
+  gap: 16px;
+  padding: 20px 14px;
+  border-radius: 28px;
+}
+.settings-nav-head { padding: 0 12px 4px; }
+.settings-nav-head h2 { font-size: 24px; }
+.settings-nav-head p { font-size: 14px; }
+.settings-nav-group { gap: 6px; }
+.settings-nav-group-title { padding: 3px 14px 5px; font-size: 13px; }
+.settings-nav-item { min-height: 66px; gap: 13px; padding: 10px 12px; border-radius: 20px; }
+.settings-nav-icon { width: 44px; height: 44px; flex-basis: 44px; border-radius: 15px; }
+.settings-nav-icon svg { width: 23px; height: 23px; }
+.settings-nav-label { font-size: 17px; }
+.settings-nav-desc { font-size: 14px; }
+.settings-nav-chevron { font-size: 20px; }
+.settings-nav-foot { padding: 4px 14px 0; font-size: 13px; }
+.settings-detail { gap: 20px; }
+.settings-detail > .settings-section { gap: 20px; }
+.settings-detail .panel { padding: 22px; border-radius: 28px; }
+.settings-detail .panel-head { gap: 10px; margin-bottom: 16px; }
+.settings-detail .panel-head h2 { font-size: 21px; }
+.settings-detail .panel-head h3 { font-size: 19px; }
+.settings-detail .row { gap: 14px; padding: 16px 18px; border-radius: 16px; }
+.settings-detail .row .title { font-size: 16px; }
+.settings-detail .row .sub { font-size: 14px; }
+.settings-detail .row .actions { gap: 8px; }
+.settings-detail .field { gap: 8px; font-size: 14px; }
+.settings-detail .small { font-size: 14px; }
+.settings-detail .btn { min-height: 48px; padding: 12px 22px; font-size: 15px; }
+.settings-detail .btn.small { min-height: 40px; padding: 8px 16px; font-size: 14px; }
+.settings-detail .chip { min-height: 38px; padding: 6px 16px; border-radius: 10px; font-size: 14px; }
+.settings-detail .badge { padding: 4px 10px; font-size: 13px; }
+.settings-detail .divider { margin: 20px 0; }
+.settings-detail input[type="text"],
+.settings-detail input[type="password"],
+.settings-detail input[type="search"],
+.settings-detail select,
+.settings-detail textarea { padding: 13px 16px; border-radius: 14px; font-size: 15px; }
+
 /* ---------- Settings: merged Kazumi Files ---------- */
 .settings-files { margin-top: 16px; }
 .settings-files-desc { margin: -4px 0 14px; }
@@ -1877,10 +1923,16 @@ textarea {
   }
   .settings-nav-head, .settings-nav-group-title, .settings-nav-foot { display: none; }
   .settings-nav-group { display: contents; }
-  .settings-nav-item { min-height: 48px; padding: 6px 8px; border-radius: 15px; gap: 8px; }
-  .settings-nav-icon { width: 32px; height: 32px; flex-basis: 32px; border-radius: 11px; }
-  .settings-nav-icon svg { width: 17px; height: 17px; }
-  .settings-nav-label { font-size: 12px; }
+  .settings-nav-item { min-height: 58px; padding: 8px 10px; border-radius: 17px; gap: 9px; }
+  .settings-nav-icon { width: 36px; height: 36px; flex-basis: 36px; border-radius: 12px; }
+  .settings-nav-icon svg { width: 19px; height: 19px; }
+  .settings-nav-label { font-size: 15px; }
+  .settings-detail .panel { padding: 16px; border-radius: 22px; }
+  .settings-detail .panel-head h2,
+  .settings-detail .panel-head h3 { font-size: 18px; }
+  .settings-detail .row { padding: 14px; }
+  .settings-detail .row .title { font-size: 15px; }
+  .settings-detail .row .sub { font-size: 13px; }
   .settings-nav-desc { display: none; }
   .settings-nav-chevron { display: none; }
   .search-top { top: var(--search-top, 64px); padding-top: 10px; }
