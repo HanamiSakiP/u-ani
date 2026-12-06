@@ -680,6 +680,7 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 		"thu": nil,
 		"fri": nil,
 	}
+	latestEpisodes := controllers.CalendarEpisodeCache()
 	for day, items := range weekly {
 		list := make([]map[string]any, 0, len(items))
 		for _, item := range items {
@@ -703,6 +704,11 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 				"episode":        nullableInt(item.Episode),
 				"subtitle_group": subtitleNames,
 				"followed":       false,
+			}
+			if info, ok := latestEpisodes[item.Name]; ok && info.Episode > 0 {
+				entry["latest_episode"] = info.Episode
+				entry["latest_episode_updated"] = info.UpdatedAt
+				entry["latest_episode_source"] = info.Source
 			}
 			meta := itemMetaForName(item.Name)
 			kazumiEpisodes, _ := kazumiDownloadInfoForMeta(meta)
@@ -790,6 +796,10 @@ func adminRouter(w http.ResponseWriter, r *http.Request, path string) {
 		adminDelete(w, r)
 	case r.Method == http.MethodPost && path == "update":
 		adminUpdate(w, r)
+	case r.Method == http.MethodPost && path == "update/kazumi":
+		adminUpdateKazumi(w, r)
+	case r.Method == http.MethodPost && path == "calendar/episodes":
+		adminCalendarEpisodes(w, r)
 	case r.Method == http.MethodPost && path == "search":
 		adminSearch(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "filter/"):
@@ -818,6 +828,14 @@ func adminRouter(w http.ResponseWriter, r *http.Request, path string) {
 		adminHTTPSettings(w, r)
 	case r.Method == http.MethodPatch && path == "http/settings":
 		adminPatchHTTPSettings(w, r)
+	case r.Method == http.MethodGet && path == "source":
+		adminSourceSettings(w, r)
+	case r.Method == http.MethodPatch && path == "source":
+		adminPatchSourceSettings(w, r)
+	case r.Method == http.MethodPost && path == "source/search":
+		adminSourceSearch(w, r)
+	case r.Method == http.MethodPost && path == "source/download":
+		adminSourceDownload(w, r)
 	case path == "sync/follows":
 		adminFollowSyncSettings(w, r)
 	case strings.HasPrefix(path, "bangumi/"):

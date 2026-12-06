@@ -464,6 +464,23 @@ details[open] > summary .media-chevron { transform: rotate(180deg); }
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
   pointer-events: none;
 }
+.cover-update-badge {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  z-index: 2;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(9, 14, 24, 0.84);
+  border: 1px solid rgba(82, 215, 255, 0.5);
+  color: #a9e9ff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+.calendar-ep-refresh { margin-left: auto; }
 .tl-cover-wrap .cover-download-badge {
   left: 4px;
   right: 4px;
@@ -791,6 +808,11 @@ details[open] > summary .media-chevron { transform: rotate(180deg); }
 .episode-actions { display: flex; gap: 6px; flex: 0 0 auto; }
 .episode-item.is-downloaded { border-color: rgba(74, 222, 154, .35); background: rgba(74, 222, 154, .06); }
 .episode-item.is-queued { opacity: .8; }
+.episode-item.is-downloading { flex-wrap: wrap; border-color: rgba(255, 196, 84, .4); background: rgba(255, 196, 84, .06); opacity: 1; }
+.episode-item .watch-ep-progress { display: none; flex-basis: 100%; }
+.episode-item .watch-ep-progress.is-active { display: block; }
+.watch-ep-progress-text { font-size: 10px; color: var(--muted); margin-top: 2px; line-height: 1.4; }
+.watch-ep-progress .progress { height: 3px; margin-top: 4px; }
 .episode-item.is-current {
   border-color: rgba(139,124,255,.45);
   background: linear-gradient(100deg, rgba(139,124,255,.22), rgba(82,215,255,.07));
@@ -853,6 +875,7 @@ details[open] > summary .media-chevron { transform: rotate(180deg); }
 .dl-pick-row.is-downloaded { border-color: rgba(74,222,154,.35); background: rgba(74,222,154,.06); }
 .dl-pick-row.is-queued { opacity: .75; }
 #download-picker-list { max-height: 46vh; overflow-y: auto; }
+#source-download-body .ep-list { max-height: 46vh; overflow-y: auto; }
 .player-ep-row { gap: 8px; }
 .player-ep-row .watch-episode-check { flex: 0 0 auto; accent-color: #8b7cff; }
 .player-ep-play {
@@ -1554,3 +1577,38 @@ body.player-pseudo-fullscreen { overflow: hidden; }
   display: inline-grid; place-items: center; border-radius: 9px;
 }
 .btn.small.history-delete svg { width: 15px; height: 15px; fill: currentColor; }
+
+/* 追更下载：下载方式与番剧选择 */
+.follow-update-modes { display: grid; gap: 10px; margin: 12px 0; }
+@media (min-width: 640px) { .follow-update-modes { grid-template-columns: 1fr 1fr; } }
+.follow-update-mode {
+  display: flex; flex-direction: column; gap: 4px; text-align: left;
+  padding: 12px; border: 1px solid var(--line-strong); border-radius: 12px;
+  background: rgba(255,255,255,.03); color: var(--text); cursor: pointer;
+  transition: border-color .16s ease, background .16s ease;
+}
+.follow-update-mode:hover { border-color: rgba(139,124,255,.45); background: rgba(139,124,255,.08); }
+.follow-update-mode.is-active {
+  border-color: rgba(139,124,255,.7);
+  background: linear-gradient(120deg, rgba(139,124,255,.22), rgba(82,215,255,.08));
+}
+.follow-update-mode-title { font-weight: 750; font-size: 13px; }
+.follow-update-mode-sub { font-size: 11px; color: var(--muted); line-height: 1.4; }
+.follow-update-tools { align-items: center; margin-bottom: 8px; }
+.follow-update-list { display: flex; flex-direction: column; gap: 6px; max-height: 46vh; overflow: auto; padding-right: 2px; }
+.follow-update-row {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: rgba(255,255,255,.025); cursor: pointer;
+}
+.follow-update-row.is-checked { border-color: rgba(139,124,255,.5); background: rgba(139,124,255,.08); }
+.follow-update-row input { accent-color: var(--accent); }
+.follow-update-cover {
+  position: relative; width: 38px; height: 52px; flex: 0 0 38px;
+  border-radius: 8px; overflow: hidden; background: rgba(255,255,255,.06);
+  display: grid; place-items: center;
+}
+.follow-update-img { width: 100%; height: 100%; object-fit: cover; display: block; position: relative; z-index: 1; }
+.follow-update-fallback { position: absolute; inset: 0; display: grid; place-items: center; font-weight: 800; color: var(--muted); }
+.follow-update-title { display: block; font-size: 12px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.follow-update-sub { display: block; font-size: 10px; color: var(--muted); margin-top: 2px; }

@@ -1406,6 +1406,98 @@ func TestMCPSettingsToggle(t *testing.T) {
 	resp.Body.Close()
 }
 
+func TestSourceSettingsSwitch(t *testing.T) {
+	dir := setupHTTPTest(t)
+	oldConfigPath := config.ConfigFilePath
+	config.ConfigFilePath = filepath.Join(dir, "config.toml")
+	t.Cleanup(func() { config.ConfigFilePath = oldConfigPath })
+	seedBangumi(t, "", 0)
+
+	server := httptest.NewServer(HandlerWithOptions(Options{Web: true, MCP: false}))
+	defer server.Close()
+
+	resp := request(t, server, http.MethodGet, "/api/admin/source", nil, testToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("source settings status = %d", resp.StatusCode)
+	}
+	payload := decodeJSON(t, resp)
+	if payload["data_source"] != string(config.SourceBangumiMoe) {
+		t.Fatalf("initial data source = %#v", payload["data_source"])
+	}
+	sites, _ := payload["sites"].([]any)
+	if len(sites) != len(config.SupportWebsite) {
+		t.Fatalf("sites = %#v", payload["sites"])
+	}
+
+	resp = request(t, server, http.MethodPatch, "/api/admin/source", map[string]any{"data_source": "unknown"}, testToken)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid source status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = request(t, server, http.MethodPatch, "/api/admin/source", map[string]any{"data_source": string(config.SourceMikan)}, testToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("switch source status = %d", resp.StatusCode)
+	}
+	payload = decodeJSON(t, resp)
+	if payload["data_source"] != string(config.SourceMikan) {
+		t.Fatalf("switched data source = %#v", payload["data_source"])
+	}
+	if config.Cfg.DataSource != config.SourceMikan {
+		t.Fatalf("config data source = %q", config.Cfg.DataSource)
+	}
+	if _, err := db.Conn.GetFollowed("Test Anime"); err == nil {
+		t.Fatal("switching source should clear old subscriptions")
+	}
+}
+
+func TestSourceSearchRequiresQuery(t *testing.T) {
+	setupHTTPTest(t)
+	server := httptest.NewServer(HandlerWithOptions(Options{Web: true, MCP: false}))
+	defer server.Close()
+
+	resp := request(t, server, http.MethodPost, "/api/admin/source/search", map[string]any{}, testToken)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty source search status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestSourceDownloadQueuesTorrent(t *testing.T) {
+	setupHTTPTest(t)
+	server := httptest.NewServer(HandlerWithOptions(Options{Web: true, MCP: false}))
+	defer server.Close()
+
+	resp := request(t, server, http.MethodPost, "/api/admin/source/download", map[string]any{
+		"name":     "Test Anime",
+		"title":    "[Sub] Test Anime - 01 [1080p]",
+		"episode":  1,
+		"download": "magnet:?xt=urn:btih:abcdef",
+	}, testToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("source download status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	downloads, err := db.Conn.GetDownloads(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(downloads) != 1 || downloads[0].Download != "magnet:?xt=urn:btih:abcdef" {
+		t.Fatalf("downloads = %#v", downloads)
+	}
+
+	resp = request(t, server, http.MethodPost, "/api/admin/source/download", map[string]any{
+		"name":     "Test Anime",
+		"title":    "bad",
+		"download": "file:///etc/passwd",
+	}, testToken)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid download url status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
 func TestHandlerOptionsDisableWebAndMCP(t *testing.T) {
 	apiOnly := httptest.NewServer(HandlerWithOptions(Options{Web: false, MCP: false}))
 	defer apiOnly.Close()

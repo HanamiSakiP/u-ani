@@ -44,9 +44,10 @@
     activeMirror: "",
     mcp: {},
     settingsTab: "bangumi",
-    settingsSection: ["sync", "history", "openlist", "files", "runtime", "data"].includes(localStorage.getItem("uani_settings_section") || "")
+    settingsSection: ["sync", "source", "history", "openlist", "files", "runtime", "data"].includes(localStorage.getItem("uani_settings_section") || "")
       ? localStorage.getItem("uani_settings_section")
       : "sync",
+    source: { data_source: "", data_source_label: "", data_source_name: "", sites: [], download_delegate: "" },
     calendar: {},
     timeline: {
       days: [],
@@ -97,7 +98,7 @@
       matchPromises: {},
     },
     detail: { subjectId: 0, subject: null, local: null, name: "", tab: "overview", sections: {}, history: { items: [], loading: false, error: "" }, collectionType: 0, collectionLoaded: false, navItems: [], navIndex: -1 },
-    watch: { name: "", loading: false, sources: [], selected: null, roads: [], error: "" },
+    watch: { name: "", loading: false, sources: [], selected: null, roads: [], error: "", downloadTasks: [], taskIds: {} },
     history: { items: [], loading: false, filter: "all", query: "", loaded: false, error: "", manage: false },
     player: null,
     playerContext: null,
@@ -107,6 +108,8 @@
     playerComments: { episode: 0, loaded: false, ascending: false, items: [], info: null, episodes: null, picker: false, loading: false },
     episodeView: localStorage.getItem("uani_episode_view") === "grid" ? "grid" : "list",
     downloadPicker: { roadIndex: 0 },
+    followUpdate: { mode: "kazumi", selected: new Set(), showAll: false },
+    sourceDownload: { name: "", names: [], keyword: "", items: [], selected: new Set(), queued: new Set(), sourceLabel: "", loading: false, error: "", searched: false },
     image: { items: [], index: 0 },
     preloaded: [],
     timer: null,
@@ -116,11 +119,17 @@
   let floatingMenu = null;
   let danmakuSourceDialog = null;
   let downloadPickerDialog = null;
+  let sourceDownloadDialog = null;
+  let followUpdateDialog = null;
+  let watchDownloadTimer = null;
+  let cacheAllDanmakuRunning = false;
+  let calendarEpisodesRunning = false;
+  let calendarEpisodeState = {};
   let navLabelTimer = null;
 
   const routes = {
     subscriptions: { title: "追番", subtitle: "收藏管理、搜索、排序与追番状态同步", render: renderSubscriptions },
-    calendar: { title: "放送日历", subtitle: "本周新番更新时间表", render: renderCalendar },
+    calendar: { title: "放送日历", subtitle: "本季度正在更新的番剧时间表", render: renderCalendar },
     timeline: { title: "时间表", subtitle: "Bangumi 番剧放送时间表（支持往季）", render: renderKazumiTimeline },
     recommend: { title: "推荐", subtitle: "Bangumi 热门与高分番剧", render: renderKazumiRecommend },
     openlist: { title: "网盘", subtitle: "浏览 OpenList 中的番剧并直接播放", render: renderOpenListPage },
@@ -547,14 +556,39 @@
       case "calendar-catchup":
         await calendarCatchup();
         break;
+      case "calendar-refresh-episodes":
+        await calendarRefreshEpisodes();
+        break;
+      case "calendar-refresh-episode":
+        await calendarRefreshEpisode(target.dataset.name || "");
+        break;
+      case "calendar-retry-failed":
+        await calendarRetryFailedEpisodes();
+        break;
       case "calendar-catchup-day":
-        await calendarCatchup(target.dataset.names || "");
+        await calendarCatchup(target.dataset.names || "", "day");
         break;
       case "add-subscription":
         openAddDialog();
         break;
       case "update-all":
-        await updateAll();
+        openFollowUpdateDialog();
+        break;
+      case "follow-update-mode":
+        setFollowUpdateMode(target.dataset.mode || "kazumi");
+        break;
+      case "follow-update-toggle-all":
+        toggleFollowUpdateAll();
+        break;
+      case "follow-update-show-all":
+        state.followUpdate.showAll = !state.followUpdate.showAll;
+        renderFollowUpdateDialog();
+        break;
+      case "follow-update-cancel":
+        closeFollowUpdateDialog();
+        break;
+      case "follow-update-confirm":
+        await startFollowUpdate();
         break;
       case "cache-followed":
         await cacheFollowed();
@@ -692,6 +726,27 @@
         break;
       case "start-watching":
         await startWatching(target.dataset.name);
+        break;
+      case "source-download":
+        openSourceDownloadDialog(target.dataset.name || detailName());
+        break;
+      case "source-download-close":
+        if (sourceDownloadDialog) closeDialog(sourceDownloadDialog);
+        break;
+      case "source-download-search":
+        await searchSourceDownloads();
+        break;
+      case "source-pick-all":
+        selectAllSourceDownloads();
+        break;
+      case "source-download-one":
+        await downloadSourceEpisode(Number(target.dataset.index), { notify: true });
+        break;
+      case "source-download-selected":
+        await downloadSelectedSourceEpisodes();
+        break;
+      case "save-source":
+        await saveDataSource(target.dataset.id || "");
         break;
       case "openlist-refresh":
         await loadOpenListDirectory(state.openlist.path, true, state.openlist.page);
@@ -1202,6 +1257,9 @@
         break;
       case "cache-file-danmaku":
         await cacheFileDanmaku(target.dataset.path, target.dataset.name, Number(target.dataset.episode) || 0, Number(target.dataset.subject) || 0);
+        break;
+      case "cache-all-danmaku":
+        await cacheAllFileDanmaku();
         break;
       case "danmaku-cache":
         await cacheCurrentDanmaku();
@@ -2199,8 +2257,6 @@
     const current = Math.max(0, Math.min(Number(context.episodeIndex) || 0, urls.length - 1));
     const sources = state.watch.sources || [];
     const sourceIndex = Number(context.sourceIndex);
-    const downloaded = downloadedWatchEpisodeSet();
-    const queued = watchQueuedEpisodeSet();
 
     const sourceSelect = sources.length ? `
       <label class="route-select-wrap"><span>播放来源</span>
@@ -2223,26 +2279,31 @@
     let body;
     if (state.episodeView === "grid") {
       body = `<div class="ep-grid">${urls.map((url, index) => {
-        const downloadedEp = downloaded.has(watchEpisodeNumber(road, index));
-        const queuedEp = !downloadedEp && queued.has(watchEpisodeNumber(road, index));
+        const info = watchRowInfo(watchEpisodeNumber(road, index));
         const active = index === current;
-        return `<button class="ep-tile player-ep-cell ${active ? "is-current" : ""} ${downloadedEp ? "is-downloaded" : ""} ${queuedEp ? "is-queued" : ""}" type="button" data-action="player-online-episode" data-road="${roadIndex}" data-index="${index}" title="${esc(url)}">
+        const percent = info.running ? watchTaskPercent(info.task) : 0;
+        const sub = !info.running && info.downloaded ? "✓ 已下载"
+          : info.running ? (percent > 0 ? `${percent}%` : "下载中")
+            : info.queued ? "已加入"
+              : info.failed ? "失败"
+                : active ? "播放中" : "未下载";
+        return `<button class="ep-tile player-ep-cell ${active ? "is-current" : ""} ${info.downloaded ? "is-downloaded" : ""} ${info.queued || info.running ? "is-queued" : ""}" type="button" data-action="player-online-episode" data-road="${roadIndex}" data-index="${index}" title="${esc(url)}">
           <span class="ep-tile-name">${esc(formatEpisodeNumber(episodeFromName(names[index] || "", index + 1)))}</span>
-          <span class="ep-tile-sub">${active ? "播放中" : downloadedEp ? "✓ 已下载" : queuedEp ? "已加入" : "未下载"}</span>
+          <span class="ep-tile-sub">${esc(sub)}</span>
         </button>`;
       }).join("")}</div>`;
     } else {
       body = `<div class="ep-list">${urls.map((url, index) => {
-        const downloadedEp = downloaded.has(watchEpisodeNumber(road, index));
-        const queuedEp = !downloadedEp && queued.has(watchEpisodeNumber(road, index));
+        const info = watchRowInfo(watchEpisodeNumber(road, index));
         const active = index === current;
         return `
-          <div class="episode-item player-ep-row ${active ? "is-current" : ""} ${downloadedEp ? "is-downloaded" : ""} ${queuedEp ? "is-queued" : ""}" data-road="${roadIndex}" data-index="${index}">
+          <div class="episode-item player-ep-row ${active ? "is-current" : ""} ${info.downloaded ? "is-downloaded" : ""} ${info.queued || info.running ? "is-queued" : ""} ${info.running ? "is-downloading" : ""}" data-road="${roadIndex}" data-index="${index}">
             <button class="episode-label player-ep-play" type="button" data-action="player-online-episode" data-road="${roadIndex}" data-index="${index}" title="${esc(url)}">
               ${esc(names[index] || `第 ${index + 1} 集`)}
               ${active ? '<span class="badge good">播放中</span>' : ""}
-              ${downloadedEp ? '<span class="badge downloaded-badge">✓ 已下载</span>' : queuedEp ? '<span class="badge muted">已加入下载</span>' : '<span class="badge muted">未下载</span>'}
+              ${watchBadgeHTML(info)}
             </button>
+            <div class="watch-ep-progress ${info.running ? "is-active" : ""}">${info.running ? watchTaskProgressInner(info.task) : ""}</div>
           </div>`;
       }).join("")}</div>`;
     }
@@ -3896,13 +3957,232 @@
     }
   }
 
-  async function updateAll() {
-    showLoading("正在启动追更…");
+  function followUpdateEntries() {
+    return (state.subscriptions || [])
+      .filter((item) => !item.is_script && (item.bangumi_name || item.name))
+      .map((item) => ({
+        name: String(item.bangumi_name || item.name || ""),
+        displayName: String(item.display_name || item.bangumi_name || item.name || ""),
+        cover: item.cover || "",
+        episode: Number(item.episode) || 0,
+        downloaded: Number(item.downloaded_count) || subscriptionCollectedCount(item),
+        weekday: String(item.update_day || ""),
+      }));
+  }
+
+  // Build a selection entry from the broadcast calendar when a subscription
+  // list item is missing (for example a followed show that was not returned by
+  // /api/index/index yet).
+  function calendarFollowEntry(name) {
+    const data = state.calendar || {};
+    for (const items of Object.values(data)) {
+      for (const item of (Array.isArray(items) ? items : [])) {
+        if (!item || !item.followed) continue;
+        const itemName = String(item.bangumi_name || item.name || "");
+        if (itemName !== name) continue;
+        return {
+          name,
+          displayName: String(item.display_name || item.name || name),
+          cover: item.cover || "",
+          episode: Number(item.episode) || 0,
+          downloaded: Number(item.downloaded_count) || 0,
+          weekday: String(item.update_day || ""),
+        };
+      }
+    }
+    return null;
+  }
+
+  function ensureFollowUpdateDialog() {
+    if (followUpdateDialog) return followUpdateDialog;
+    const dialog = document.createElement("dialog");
+    dialog.className = "dialog";
+    dialog.innerHTML = `
+      <div class="dialog-card" style="max-width:720px;max-height:88vh;overflow:auto">
+        <button class="modal-close" type="button" data-action="follow-update-cancel" aria-label="关闭">×</button>
+        <h2 id="follow-update-title">追更下载</h2>
+        <p class="muted small" id="follow-update-desc"></p>
+        <div id="follow-update-body"></div>
+        <div class="dialog-actions">
+          <button class="btn ghost" type="button" data-action="follow-update-cancel">取消</button>
+          <button class="btn primary" type="button" data-action="follow-update-confirm">开始下载</button>
+        </div>
+      </div>`;
+    dialog.addEventListener("change", (event) => {
+      const check = event.target.closest(".follow-update-check");
+      if (!check) return;
+      const name = check.dataset.name || "";
+      if (!name) return;
+      if (check.checked) state.followUpdate.selected.add(name);
+      else state.followUpdate.selected.delete(name);
+      const row = check.closest(".follow-update-row");
+      if (row) row.classList.toggle("is-checked", check.checked);
+      updateFollowUpdateCount();
+    });
+    document.body.append(dialog);
+    followUpdateDialog = dialog;
+    return dialog;
+  }
+
+  function renderFollowUpdateDialog() {
+    const dialog = ensureFollowUpdateDialog();
+    const entries = Array.isArray(state.followUpdate.entries) ? state.followUpdate.entries : followUpdateEntries();
+    const valid = new Set(entries.map((item) => item.name));
+    for (const name of Array.from(state.followUpdate.selected)) {
+      if (!valid.has(name)) state.followUpdate.selected.delete(name);
+    }
+    const total = entries.length;
+    const limit = state.followUpdate.showAll ? total : Math.min(9, total);
+    const shown = entries.slice(0, limit);
+    const mode = state.followUpdate.mode === "source" ? "source" : "kazumi";
+    const scope = state.followUpdate.scope || "";
+    const title = dialog.querySelector("#follow-update-title");
+    if (title) title.textContent = scope === "week" ? "追更本周（周一至周日）" : scope === "day" ? "追更当日" : "追更下载";
+    const desc = dialog.querySelector("#follow-update-desc");
+    if (desc) {
+      const prefix = scope === "week"
+        ? `本周（周一至周日，仅放送日历范围）共 ${total} 部追番`
+        : scope === "day"
+          ? `当日共 ${total} 部追番`
+          : `共 ${total} 部追番`;
+      desc.textContent = total > 9
+        ? `${prefix}，默认显示前 9 部。选择下载方式并勾选要追更的番剧，然后点击「开始下载」。`
+        : `${prefix}。选择下载方式并勾选要追更的番剧，然后点击「开始下载」。`;
+    }
+    const body = dialog.querySelector("#follow-update-body");
+    if (!body) return;
+    const modes = `
+      <div class="follow-update-modes">
+        <button type="button" class="follow-update-mode ${mode === "kazumi" ? "is-active" : ""}" data-action="follow-update-mode" data-mode="kazumi">
+          <span class="follow-update-mode-title">Kazumi / 数据源在线下载</span>
+          <span class="follow-update-mode-sub">使用已安装的 Kazumi 规则搜索并下载缺失剧集，进度实时显示在下载任务中。</span>
+        </button>
+        <button type="button" class="follow-update-mode ${mode === "source" ? "is-active" : ""}" data-action="follow-update-mode" data-mode="source">
+          <span class="follow-update-mode-title">数据源 / BT 下载（原有方式）</span>
+          <span class="follow-update-mode-sub">按当前数据源的种子，通过已配置的下载器获取新剧集。</span>
+        </button>
+      </div>`;
+    const allSelected = shown.length > 0 && shown.every((item) => state.followUpdate.selected.has(item.name));
+    const toolbar = `
+      <div class="toolbar follow-update-tools">
+        <button type="button" class="btn small" data-action="follow-update-toggle-all">${allSelected ? "取消全选" : "全选"}</button>
+        <span class="muted small" id="follow-update-count"></span>
+        <div class="spacer"></div>
+        ${total > 9 ? `<button type="button" class="btn small ghost" data-action="follow-update-show-all">${state.followUpdate.showAll ? "收起" : `显示全部 ${total} 部`}</button>` : ""}
+      </div>`;
+    const list = shown.length ? `<div class="follow-update-list">${shown.map((item) => {
+      const checked = state.followUpdate.selected.has(item.name);
+      const cover = coverURL(item.cover);
+      const weekday = item.weekday ? dayName(item.weekday) : "";
+      const meta = [
+        weekday && weekday !== "未知" ? weekday : "",
+        item.episode ? `EP ${formatEpisodeNumber(item.episode)}` : "",
+        item.downloaded ? `已缓存 ${item.downloaded} 集` : "",
+      ].filter(Boolean).join(" · ");
+      return `<label class="follow-update-row ${checked ? "is-checked" : ""}">
+        <input type="checkbox" class="follow-update-check" data-name="${esc(item.name)}" ${checked ? "checked" : ""} />
+        <span class="follow-update-cover">
+          <span class="follow-update-fallback">${esc((item.displayName || item.name || "?").slice(0, 1))}</span>
+          ${cover ? coverImgTag(cover, item.displayName || item.name, "follow-update-img", "", true) : ""}
+        </span>
+        <span class="grow" style="min-width:0">
+          <span class="follow-update-title">${esc(item.displayName || item.name)}</span>
+          <span class="follow-update-sub">${esc(meta || "尚无下载记录")}</span>
+        </span>
+      </label>`;
+    }).join("")}</div>` : emptyState("♡", "还没有可追更的追番");
+    body.innerHTML = `${modes}${toolbar}${list}`;
+    updateFollowUpdateCount();
+  }
+
+  function updateFollowUpdateCount() {
+    if (!followUpdateDialog) return;
+    const count = state.followUpdate.selected.size;
+    const label = followUpdateDialog.querySelector("#follow-update-count");
+    if (label) label.textContent = `已选 ${count} 部`;
+    const confirm = followUpdateDialog.querySelector('[data-action="follow-update-confirm"]');
+    if (confirm) {
+      confirm.disabled = count === 0;
+      confirm.textContent = count > 0 ? `开始下载（${count} 部）` : "开始下载";
+    }
+  }
+
+  function setFollowUpdateMode(mode) {
+    state.followUpdate.mode = mode === "source" ? "source" : "kazumi";
+    renderFollowUpdateDialog();
+  }
+
+  function toggleFollowUpdateAll() {
+    const entries = Array.isArray(state.followUpdate.entries) ? state.followUpdate.entries : followUpdateEntries();
+    const limit = state.followUpdate.showAll ? entries.length : Math.min(9, entries.length);
+    const shown = entries.slice(0, limit);
+    const allSelected = shown.length > 0 && shown.every((item) => state.followUpdate.selected.has(item.name));
+    for (const item of shown) {
+      if (allSelected) state.followUpdate.selected.delete(item.name);
+      else state.followUpdate.selected.add(item.name);
+    }
+    renderFollowUpdateDialog();
+  }
+
+  function closeFollowUpdateDialog() {
+    if (followUpdateDialog && followUpdateDialog.open) closeDialog(followUpdateDialog);
+  }
+
+  async function openFollowUpdateDialog(options = {}) {
+    if (!Array.isArray(state.subscriptions) || !state.subscriptions.length) {
+      try {
+        const payload = await api("/api/index/index");
+        state.subscriptions = Array.isArray(payload.data) ? payload.data : [];
+      } catch (_) {}
+    }
+    const onlyNames = Array.isArray(options.names)
+      ? [...new Set(options.names.map((name) => String(name || "").trim()).filter(Boolean))]
+      : null;
+    let entries = followUpdateEntries();
+    if (onlyNames) {
+      const byName = new Map(entries.map((item) => [item.name, item]));
+      entries = onlyNames
+        .map((name) => byName.get(name) || calendarFollowEntry(name))
+        .filter(Boolean);
+    }
+    if (!entries.length) {
+      toast(onlyNames ? "本周（周一至周日）没有可追更的已订阅番剧" : "还没有可追更的番剧", "warn");
+      return;
+    }
+    const previousMode = state.followUpdate && state.followUpdate.mode === "source" ? "source" : "kazumi";
+    state.followUpdate = {
+      mode: previousMode,
+      showAll: false,
+      selected: new Set(entries.map((item) => item.name)),
+      entries,
+      scope: options.scope === "week" || options.scope === "day" ? options.scope : "",
+    };
+    renderFollowUpdateDialog();
+    openDialog(ensureFollowUpdateDialog());
+  }
+
+  async function startFollowUpdate() {
+    const names = Array.from(state.followUpdate.selected).filter(Boolean);
+    if (!names.length) {
+      toast("请先选择要追更的番剧", "warn");
+      return;
+    }
+    const mode = state.followUpdate.mode === "source" ? "source" : "kazumi";
+    closeFollowUpdateDialog();
+    showLoading(mode === "kazumi" ? `正在启动 Kazumi 追更（${names.length} 部）…` : `正在启动追更下载（${names.length} 部）…`);
     try {
-      await api("/api/admin/update", { method: "POST", body: { not_ignore: true }, admin: true });
-      toast("已开始追更，正在后台检查并下载可用的新剧集", "good");
-      setTimeout(() => { if (state.route === "subscriptions") renderSubscriptions(true); }, 4000);
-      setTimeout(() => { if (state.route === "subscriptions") renderSubscriptions(true); }, 12000);
+      if (mode === "kazumi") {
+        await api("/api/admin/update/kazumi", { method: "POST", body: { names }, admin: true, timeout: 20000 });
+      } else {
+        await api("/api/admin/update", { method: "POST", body: { names, not_ignore: true }, admin: true, timeout: 20000 });
+      }
+      const label = mode === "kazumi" ? "Kazumi 在线源" : "数据源 / BT";
+      toast(`已开始追更 ${names.length} 部番剧`, "good");
+      showNotice("追更下载已开始", `已通过${label}开始追更 ${names.length} 部番剧，下载进度可在「设置 → Kazumi 文件」查看。`, "good", { action: "go-files-tasks", label: "查看下载" });
+      setTimeout(() => { if (state.route === "calendar") renderCalendar(true); if (state.route === "subscriptions") renderSubscriptions(true); }, 4000);
+      setTimeout(() => { if (state.route === "calendar") renderCalendar(true); if (state.route === "subscriptions") renderSubscriptions(true); }, 12000);
+    } catch (err) {
+      showNotice("追更下载失败", err && err.message ? err.message : String(err), "bad");
     } finally {
       hideLoading();
     }
@@ -4249,6 +4529,8 @@
       error: "",
       progress: { total: 0, done: 0 },
       queuedEpisodes: new Set(),
+      downloadTasks: [],
+      taskIds: {},
     };
     openDialog(modal);
     await switchWatchSource(0, {
@@ -4303,32 +4585,168 @@
     }).catch(() => {});
   }
 
-  async function calendarCatchup(namesArg = "") {
+  const CALENDAR_DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+  const CALENDAR_REFRESH_CHUNK = 8;
+
+  function calendarEpisodeNames(namesArg = null) {
+    if (Array.isArray(namesArg) && namesArg.length) {
+      return [...new Set(namesArg.map((name) => String(name || "").trim()).filter(Boolean))];
+    }
+    const data = state.calendar || {};
+    const names = [];
+    for (const day of CALENDAR_DAYS) {
+      for (const item of (Array.isArray(data[day]) ? data[day] : [])) {
+        if (item && item.name) names.push(String(item.name));
+      }
+    }
+    return [...new Set(names)];
+  }
+
+  async function requestCalendarEpisodes(names) {
+    const payload = await api("/api/admin/calendar/episodes", {
+      method: "POST",
+      body: { names },
+      admin: true,
+      timeout: 90000,
+    });
+    return {
+      payload: payload || {},
+      episodes: payload && payload.episodes ? payload.episodes : {},
+    };
+  }
+
+  function applyCalendarEpisodeResults(names, payload, episodes) {
+    const data = state.calendar || {};
+    let updated = 0;
+    let failed = 0;
+    let kazumiHits = 0;
+    for (const name of names) {
+      const info = episodes[name];
+      const episode = Number(info && info.episode) || 0;
+      if (episode > 0) {
+        for (const day of CALENDAR_DAYS) {
+          for (const item of (Array.isArray(data[day]) ? data[day] : [])) {
+            if (!item || item.name !== name) continue;
+            item.latest_episode = episode;
+            item.latest_episode_updated = Number(info.updated_at) || 0;
+            item.latest_episode_source = info.source || "";
+          }
+        }
+        calendarEpisodeState[name] = { loading: false, error: "" };
+        updated += 1;
+        if (info.source === "kazumi") kazumiHits += 1;
+      } else {
+        const error = (payload.errors && payload.errors[name]) || "没有找到已更新的剧集";
+        calendarEpisodeState[name] = { loading: false, error };
+        failed += 1;
+      }
+    }
+    return { updated, failed, kazumiHits };
+  }
+
+  async function calendarRefreshEpisodes(namesArg = null) {
+    if (calendarEpisodesRunning) return;
+    const unique = calendarEpisodeNames(namesArg);
+    if (!unique.length) {
+      toast("放送日历还没有番剧", "warn");
+      return;
+    }
+    const chunks = [];
+    for (let i = 0; i < unique.length; i += CALENDAR_REFRESH_CHUNK) {
+      chunks.push(unique.slice(i, i + CALENDAR_REFRESH_CHUNK));
+    }
+    calendarEpisodesRunning = true;
+    const snapshot = captureScrollPosition();
+    let updated = 0;
+    let failed = 0;
+    let done = 0;
+    let kazumiHits = 0;
+    showLoading(`正在更新集数 0/${unique.length}…`);
+    try {
+      for (let index = 0; index < chunks.length; index++) {
+        if (loadingText) loadingText.textContent = `正在更新集数 ${done}/${unique.length}（第 ${index + 1}/${chunks.length} 批）…`;
+        const { payload, episodes } = await requestCalendarEpisodes(chunks[index]);
+        const counts = applyCalendarEpisodeResults(chunks[index], payload, episodes);
+        updated += counts.updated;
+        failed += counts.failed;
+        kazumiHits += counts.kazumiHits;
+        done += chunks[index].length;
+      }
+      renderCalendarContent();
+      withPreservedScroll(snapshot);
+      const kazumiNote = kazumiHits ? `，Kazumi ${kazumiHits} 部` : "";
+      showNotice("已更新集数", `成功 ${updated} 部${kazumiNote}${failed ? `，失败 ${failed} 部` : ""}`, failed ? "warn" : "good");
+    } catch (err) {
+      if (err && err.cancelled) return;
+      showNotice("更新集数失败", err && err.message ? err.message : String(err), "bad");
+    } finally {
+      calendarEpisodesRunning = false;
+      hideLoading();
+    }
+  }
+
+  async function calendarRefreshEpisode(name) {
+    const key = String(name || "").trim();
+    if (!key) return;
+    const current = calendarEpisodeState[key];
+    if (current && current.loading) return;
+    calendarEpisodeState[key] = { loading: true, error: "" };
+    const snapshot = captureScrollPosition();
+    renderCalendarContent();
+    withPreservedScroll(snapshot);
+    try {
+      const { payload, episodes } = await requestCalendarEpisodes([key]);
+      const counts = applyCalendarEpisodeResults([key], payload, episodes);
+      renderCalendarContent();
+      withPreservedScroll(snapshot);
+      if (counts.failed) {
+        const error = (calendarEpisodeState[key] && calendarEpisodeState[key].error) || "更新失败";
+        const hint = String(error).includes("Kazumi 来源") ? "，可打开「开始观看」搜索弹窗添加别名后重试" : "";
+        toast(`更新失败：${key} · ${error}${hint}`, "warn", 5200);
+      } else {
+        const info = episodes[key];
+        const episode = Number(info && info.episode) || 0;
+        toast(`已更新：${key}${episode ? ` 已更新 ${episode} 集` : ""}`, "good");
+      }
+    } catch (err) {
+      if (err && err.cancelled) return;
+      const message = err && err.message ? err.message : String(err);
+      calendarEpisodeState[key] = { loading: false, error: message };
+      renderCalendarContent();
+      withPreservedScroll(snapshot);
+      const hint = String(message).includes("Kazumi 来源") ? "，可打开「开始观看」搜索弹窗添加别名后重试" : "";
+      toast(`更新失败：${key} · ${message}${hint}`, "warn", 5200);
+    }
+  }
+
+  async function calendarRetryFailedEpisodes() {
+    const names = Object.keys(calendarEpisodeState).filter((name) => calendarEpisodeState[name] && calendarEpisodeState[name].error);
+    if (!names.length) {
+      toast("没有需要重试的番剧", "warn");
+      return;
+    }
+    await calendarRefreshEpisodes(names);
+  }
+
+  async function calendarCatchup(namesArg = "", scope = "week") {
     let names = [];
     if (namesArg) {
       names = namesArg.split("|").map((name) => name.trim()).filter(Boolean);
     } else {
       const data = state.calendar || {};
-      for (const items of Object.values(data)) {
-        for (const item of (Array.isArray(items) ? items : [])) {
+      // Only the Monday–Sunday range displayed by the broadcast calendar.
+      for (const day of ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]) {
+        for (const item of (Array.isArray(data[day]) ? data[day] : [])) {
           if (item.followed && item.bangumi_name) names.push(item.bangumi_name);
         }
       }
     }
     names = [...new Set(names)];
     if (!names.length) {
-      toast("本周没有已订阅的番剧可追更", "warn");
+      toast(scope === "day" ? "当日没有已订阅的番剧可追更" : "本周（周一至周日）没有已订阅的番剧可追更", "warn");
       return;
     }
-    showLoading(`正在启动追更 ${names.length} 部番剧…`);
-    try {
-      await api("/api/admin/update", { method: "POST", body: { names, not_ignore: true }, admin: true });
-      toast(`已开始追更 ${names.length} 部番剧，后台处理中`, "good");
-      setTimeout(() => { if (state.route === "calendar") renderCalendar(true); if (state.route === "subscriptions") renderSubscriptions(true); }, 4000);
-      setTimeout(() => { if (state.route === "calendar") renderCalendar(true); if (state.route === "subscriptions") renderSubscriptions(true); }, 12000);
-    } finally {
-      hideLoading();
-    }
+    await openFollowUpdateDialog({ names, scope });
   }
 
   function renderCalendarContent() {
@@ -4343,7 +4761,8 @@
       }
     }
     const uniqueFollowed = [...new Set(allFollowedNames)];
-    setActions(`<button class="btn" data-action="refresh">刷新</button>${uniqueFollowed.length ? `<button class="btn primary" data-action="calendar-catchup">追更本周 (${uniqueFollowed.length})</button>` : ""}`);
+    const failedEpisodes = Object.keys(calendarEpisodeState).filter((name) => calendarEpisodeState[name] && calendarEpisodeState[name].error);
+    setActions(`<button class="btn" data-action="refresh">刷新</button><button class="btn" data-action="calendar-refresh-episodes" title="使用与「开始观看」相同的 Kazumi 规则搜索，需要网络">更新集数</button>${failedEpisodes.length ? `<button class="btn" data-action="calendar-retry-failed">重试失败 (${failedEpisodes.length})</button>` : ""}${uniqueFollowed.length ? `<button class="btn primary" data-action="calendar-catchup">追更本周 (${uniqueFollowed.length})</button>` : ""}`);
 
     view.innerHTML = `<div class="roads">${order.map((day) => {
       const items = Array.isArray(data[day]) ? data[day] : [];
@@ -4357,22 +4776,32 @@
           </div>
           ${items.length ? `<div class="grid card-grid">${items.map((item, index) => {
             const installed = Number(item.installed_count || (Array.isArray(item.installed_episodes) ? item.installed_episodes.length : 0) || 0);
-            const downloadedCount = Number(item.downloaded_count || (Array.isArray(item.downloaded_episodes) ? item.downloaded_episodes.length : 0) || (Array.isArray(item.kazumi_episodes) ? item.kazumi_episodes.length : 0) || 0);
-            const downloaded = downloadedCount > 0 || !!item.downloaded;
+            const latest = Number(item.latest_episode) || 0;
+            const latestUpdated = Number(item.latest_episode_updated) || 0;
+            const latestSource = item.latest_episode_source === "kazumi" ? "Kazumi" : item.latest_episode_source === "datasource" ? "数据源" : "";
+            const latestTitle = [
+              latestUpdated ? `最后更新：${formatTime(latestUpdated)}` : "",
+              latestSource ? `来源：${latestSource}` : "",
+            ].filter(Boolean).join(" · ");
             const badges = [];
-            if (item.followed) badges.push(`<span class="badge ${installed > 0 ? "good" : "warn"}">已装 ${installed} 集</span>`);
+            if (item.followed) badges.push(`<span class="badge ${installed > 0 ? "good" : "warn"}">已缓存 ${installed} 集</span>`);
             else badges.push('<span class="badge muted">未订阅</span>');
-            if (downloaded) badges.push(`<span class="badge good">已下载 ${downloadedCount || ""} 集</span>`);
+            const episodeState = calendarEpisodeState[item.name] || {};
+            const episodeLoading = !!episodeState.loading;
+            const episodeError = episodeState.error || "";
+            const episodeLabel = episodeLoading ? "更新中" : episodeError ? "重试" : "更新集数";
+            const episodeButton = `<button class="btn small ${episodeError ? "" : "ghost"} calendar-ep-refresh" type="button" data-action="calendar-refresh-episode" data-name="${esc(item.name)}" ${episodeLoading ? "disabled" : ""} title="${esc(episodeError ? `上次更新失败：${episodeError}` : "只更新这部番剧的已更新集数")}">${episodeLoading ? '<span class="spin" style="width:10px;height:10px"></span> ' : ""}${esc(episodeLabel)}</button>`;
             return `
             <article class="show-card" data-action="open-calendar-item" data-name="${esc(item.name)}" data-cover="${esc(item.cover || "")}" data-day="${esc(item.update_day || "")}" data-list-day="${esc(day)}" data-card-index="${index}" data-episode="${Number(item.episode || 0)}" data-subtitles="${esc((item.subtitle_group || []).join(","))}" data-status="${Number(item.status || 0)}">
               <div class="cover-wrap">
                 <div class="cover-fallback">${esc((item.name || "?").slice(0, 1))}</div>
                 ${coverImgTag(coverURL(item.cover), "", "cover", "", index < 8)}
+                ${latest ? `<span class="cover-update-badge" title="${esc(latestTitle || "手动更新集数后显示")}">已更新 ${latest} 集</span>` : ""}
               </div>
               <div class="show-meta">
                 <div class="show-name">${esc(item.name)}</div>
                 <div class="show-sub"><span>源 ${Number(item.episode || 0)}</span><span>${esc(dayName(item.update_day || ""))}</span></div>
-                <div class="chips" style="margin-top:6px">${badges.join("")}</div>
+                <div class="chips" style="margin-top:6px">${badges.join("")}${episodeButton}</div>
               </div>
             </article>`;
           }).join("")}</div>` : `<p class="muted small">今天没有放送。</p>`}
@@ -6182,6 +6611,7 @@
           ${collection}
           <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap">
             <button class="btn primary" data-action="start-watching" data-name="${esc(name)}">开始观看</button>
+            <button class="btn" data-action="source-download" data-name="${esc(name)}" title="使用当前数据源搜索匹配种子并下载">数据源下载</button>
             ${state.detail.subjectId && !local.bangumi_name ? `<button class="btn" data-action="add-kazumi-subject" data-id="${esc(state.detail.subjectId)}">添加订阅</button>` : ""}
             ${subject.url ? `<a class="btn ghost" href="${esc(subject.url)}" target="_blank" rel="noopener">打开 bgm.tv</a>` : ""}
             ${local.bangumi_name ? `<button class="btn danger" data-action="delete-show" data-name="${esc(local.bangumi_name)}">取消订阅</button>` : ""}
@@ -6797,6 +7227,8 @@
       error: "",
       progress: { total: 0, done: 0 },
       queuedEpisodes: new Set(),
+      downloadTasks: [],
+      taskIds: {},
     };
     openDialog(modal);
     renderWatch();
@@ -6938,6 +7370,7 @@
       <div class="fade-in">${body}</div>
     `;
     if (preserveScroll) modalBody.scrollTop = scrollTop;
+    if (watch.selected) startWatchDownloadPolling();
   }
 
   // Episodes already available locally (from Kazumi downloads or an existing
@@ -6956,6 +7389,13 @@
       const number = Number(key);
       if (entry && entry.path && Number.isFinite(number) && number > 0) episodes.add(Math.floor(number));
     });
+    // Download tasks that finished while the watch page is open are not yet
+    // reflected in state.detail.local, so treat completed tasks as downloaded.
+    (Array.isArray(state.watch.downloadTasks) ? state.watch.downloadTasks : []).forEach((task) => {
+      if (!watchTaskMatches(task) || Number(task.status) !== 2) return;
+      const episode = Math.floor(Number(task.episode) || 0);
+      if (episode > 0) episodes.add(episode);
+    });
     return episodes;
   }
 
@@ -6968,38 +7408,209 @@
     return state.watch.queuedEpisodes;
   }
 
-  function markWatchEpisodeQueued(roadIndex, episodeIndex) {
-    const row = modalBody.querySelector(`.episode-item[data-road="${roadIndex}"][data-index="${episodeIndex}"], .player-ep-cell[data-road="${roadIndex}"][data-index="${episodeIndex}"]`);
-    if (!row) return;
-    row.classList.add("is-queued");
+  function watchDownloadNameCandidates() {
+    const local = (state.detail && state.detail.local) || {};
+    return [
+      state.watch && state.watch.name,
+      state.watch && state.watch.displayName,
+      local.bangumi_name,
+      local.display_name,
+    ].map((value) => String(value || "").trim()).filter(Boolean);
+  }
+
+  function watchTaskMatches(task) {
+    if (!task) return false;
+    const id = String(task.id || "");
+    const ids = state.watch && state.watch.taskIds;
+    if (id && ids && Object.values(ids).some((value) => String(value) === id)) return true;
+    const taskName = normalizeWatchName(task.name || "");
+    if (!taskName) return false;
+    return watchDownloadNameCandidates().some((name) => {
+      const value = normalizeWatchName(name);
+      if (!value) return false;
+      return value === taskName || value.includes(taskName) || taskName.includes(value);
+    });
+  }
+
+  function watchEpisodeTask(episode) {
+    const target = Math.floor(Number(episode) || 0);
+    if (!target) return null;
+    const tasks = (Array.isArray(state.watch.downloadTasks) ? state.watch.downloadTasks : [])
+      .filter((task) => watchTaskMatches(task) && Math.floor(Number(task.episode) || 0) === target);
+    if (!tasks.length) return null;
+    const done = tasks.find((task) => Number(task.status) === 2);
+    if (done) return done;
+    return tasks.reduce((best, task) => {
+      if (!best) return task;
+      return (Number(task.updated_time) || 0) >= (Number(best.updated_time) || 0) ? task : best;
+    }, null);
+  }
+
+  function watchTaskPercent(task) {
+    if (!task) return 0;
+    const reported = Number(task.progress) || 0;
+    if (reported > 0) return Math.min(99, Math.max(1, Math.floor(reported)));
+    const size = Number(task.size) || 0;
+    const total = Number(task.total_size) || 0;
+    if (size > 0 && total > 0) return Math.min(99, Math.max(1, Math.floor(size * 100 / total)));
+    return 0;
+  }
+
+  function watchTaskProgressInner(task) {
+    if (!task) return "";
+    const status = Number(task.status);
+    const percent = watchTaskPercent(task);
+    const bits = [];
+    bits.push(status === 0 ? "等待中" : status === 1 ? (percent > 0 ? `下载中 ${percent}%` : "下载中") : "准备下载");
+    const speed = Number(task.speed) || 0;
+    if (speed > 0) bits.push(`${formatSize(speed)}/s`);
+    const size = Number(task.size) || 0;
+    const total = Number(task.total_size) || 0;
+    if (size > 0) bits.push(total > 0 ? `${formatSize(size)} / ${formatSize(total)}` : formatSize(size));
+    if (task.error) bits.push(String(task.error));
+    const bar = percent > 0
+      ? `<div class="progress"><i style="width:${percent}%"></i></div>`
+      : `<div class="progress"><i class="indeterminate"></i></div>`;
+    return `<div class="watch-ep-progress-text">${bits.map((value) => esc(value)).join(" · ")}</div>${bar}`;
+  }
+
+  function watchRowInfo(episode) {
+    const task = watchEpisodeTask(episode);
+    const status = task ? Number(task.status) : -1;
+    const downloaded = downloadedWatchEpisodeSet().has(episode) || status === 2;
+    const running = !downloaded && (status === 0 || status === 1);
+    const failed = !downloaded && status === 3;
+    const queued = !downloaded && !running && !failed && watchQueuedEpisodeSet().has(episode);
+    return { task, downloaded, running, failed, queued };
+  }
+
+  function watchBadgeHTML(info) {
+    if (info.downloaded) return '<span class="badge downloaded-badge watch-ep-badge">✓ 已下载</span>';
+    if (info.running) {
+      const percent = watchTaskPercent(info.task);
+      const label = Number(info.task.status) === 0 ? "等待下载" : (percent > 0 ? `下载中 ${percent}%` : "下载中");
+      return `<span class="badge warn watch-ep-badge">${esc(label)}</span>`;
+    }
+    if (info.failed) return '<span class="badge bad watch-ep-badge">下载失败</span>';
+    if (info.queued) return '<span class="badge muted watch-queued-badge watch-ep-badge">已加入下载</span>';
+    return '<span class="watch-ep-badge"></span>';
+  }
+
+  function watchDownloadButtonHTML(info, roadIndex, index) {
+    if (info.downloaded) return '<button class="btn small watch-ep-download" type="button" disabled title="该集已下载，不能重复下载">已下载</button>';
+    if (info.running) {
+      const percent = watchTaskPercent(info.task);
+      const label = Number(info.task.status) === 0 ? "等待中" : (percent > 0 ? `${percent}%` : "下载中");
+      return `<button class="btn small watch-ep-download" type="button" disabled title="正在下载">${esc(label)}</button>`;
+    }
+    if (info.queued) return '<button class="btn small watch-ep-download" type="button" disabled title="该集已加入下载队列">已加入</button>';
+    if (info.failed) return `<button class="btn small primary watch-ep-download" data-action="watch-episode" data-road="${roadIndex}" data-index="${index}" title="重新下载">重试</button>`;
+    return `<button class="btn small primary watch-ep-download" data-action="watch-episode" data-road="${roadIndex}" data-index="${index}">下载</button>`;
+  }
+
+  function applyWatchEpisodeRow(row, info) {
+    row.classList.toggle("is-downloaded", !!info.downloaded);
+    row.classList.toggle("is-queued", !!info.queued || !!info.running);
+    row.classList.toggle("is-downloading", !!info.running);
     const box = row.querySelector(".watch-episode-check");
     if (box) {
-      box.checked = false;
-      box.disabled = true;
+      box.disabled = !!(info.downloaded || info.running || info.queued);
+      if (box.disabled) box.checked = false;
     }
-    const button = row.querySelector('[data-action="watch-episode"]');
+    const badge = row.querySelector(".watch-ep-badge");
+    if (badge) badge.outerHTML = watchBadgeHTML(info);
+    const progress = row.querySelector(".watch-ep-progress");
+    if (progress) {
+      progress.classList.toggle("is-active", !!info.running);
+      progress.innerHTML = info.running ? watchTaskProgressInner(info.task) : "";
+    }
+    const button = row.querySelector(".watch-ep-download");
     if (button) {
-      button.removeAttribute("data-action");
-      button.disabled = true;
-      button.classList.remove("primary");
-      button.textContent = "已加入";
-      button.title = "该集已加入下载队列";
+      const disabled = !!(info.downloaded || info.running || info.queued);
+      button.disabled = disabled;
+      if (disabled) button.removeAttribute("data-action");
+      else button.setAttribute("data-action", "watch-episode");
+      if (info.downloaded) button.textContent = "已下载";
+      else if (info.running) {
+        const percent = watchTaskPercent(info.task);
+        button.textContent = Number(info.task.status) === 0 ? "等待中" : (percent > 0 ? `${percent}%` : "下载中");
+      } else if (info.queued) button.textContent = "已加入";
+      else if (info.failed) button.textContent = "重试";
+      else button.textContent = "下载";
     }
     const gridSub = row.querySelector(".ep-tile-sub");
     if (gridSub) {
-      gridSub.textContent = "已加入";
-      row.classList.add("is-queued");
+      if (info.downloaded) gridSub.textContent = "✓ 已下载";
+      else if (info.running) {
+        const percent = watchTaskPercent(info.task);
+        gridSub.textContent = percent > 0 ? `${percent}%` : "下载中";
+      } else if (info.queued) gridSub.textContent = "已加入";
+      else if (info.failed) gridSub.textContent = "失败";
     }
-    const label = row.querySelector(".episode-label");
-    if (label && !label.querySelector(".watch-queued-badge")) {
-      label.insertAdjacentHTML("beforeend", ' <span class="badge muted watch-queued-badge">已加入下载</span>');
+  }
+
+  function updateWatchDownloadRows() {
+    if (!state.watch.selected) return;
+    $$(".episode-item[data-road]", modalBody).forEach((row) => {
+      const roadIndex = Number(row.dataset.road);
+      const index = Number(row.dataset.index);
+      const road = (state.watch.roads || [])[roadIndex];
+      if (!road) return;
+      applyWatchEpisodeRow(row, watchRowInfo(watchEpisodeNumber(road, index)));
+    });
+  }
+
+  function startWatchDownloadPolling() {
+    if (watchDownloadTimer) return;
+    watchDownloadTimer = setInterval(() => { refreshWatchDownloads(); }, 2500);
+    refreshWatchDownloads();
+  }
+
+  function stopWatchDownloadPolling() {
+    if (watchDownloadTimer) {
+      clearInterval(watchDownloadTimer);
+      watchDownloadTimer = null;
     }
+  }
+
+  async function refreshWatchDownloads() {
+    if (!modal.open || !state.watch || !state.watch.name) {
+      if (!modal.open) stopWatchDownloadPolling();
+      return;
+    }
+    if (!state.token) return;
+    try {
+      const payload = await api("/api/admin/kazumi/downloads", { admin: true, timeout: 8000 });
+      const tasks = (Array.isArray(payload.tasks) ? payload.tasks : []).filter((task) => watchTaskMatches(task));
+      const signature = (list) => (list || [])
+        .map((task) => [task.id, task.status, task.progress, task.size, task.total_size, task.speed].join(":"))
+        .sort()
+        .join("|");
+      if (signature(tasks) === signature(state.watch.downloadTasks)) return;
+      state.watch.downloadTasks = tasks;
+      const queued = watchQueuedEpisodeSet();
+      for (const task of tasks) {
+        const status = Number(task.status);
+        if (status === 2 || status === 3 || status === 4) {
+          queued.delete(Math.floor(Number(task.episode) || 0));
+        }
+      }
+      updateWatchDownloadRows();
+      if (state.playerContext && state.playerContext.kind === "online") refreshPlayerEpisodePanel();
+      updateDownloadPickerProgress();
+    } catch (_) {}
+  }
+
+  function markWatchEpisodeQueued(roadIndex, episodeIndex) {
+    const road = (state.watch.roads || [])[roadIndex];
+    if (!road) return;
+    const row = modalBody.querySelector(`.episode-item[data-road="${roadIndex}"][data-index="${episodeIndex}"], .player-ep-cell[data-road="${roadIndex}"][data-index="${episodeIndex}"]`);
+    if (row) applyWatchEpisodeRow(row, watchRowInfo(watchEpisodeNumber(road, episodeIndex)));
   }
 
   function watchRoadsTemplate(roads) {
     if (!roads || !roads.length) return emptyState("◌", "该来源没有可用剧集");
     const downloadedEpisodes = downloadedWatchEpisodeSet();
-    const queuedEpisodes = watchQueuedEpisodeSet();
     const bestIndex = roads.reduce((best, road, index, list) => (road.urls.length > list[best].urls.length ? index : best), 0);
     return `<div class="roads">${roads.map((road, roadIndex) => {
       const hidden = roads.length > 1 && roadIndex !== bestIndex && !state.watch.showAllRoads;
@@ -7016,22 +7627,18 @@
         </div>
         <div class="episode-list">${road.urls.map((url, index) => {
           const episode = watchEpisodeNumber(road, index);
-          const downloaded = downloadedEpisodes.has(episode);
-          const queued = !downloaded && queuedEpisodes.has(episode);
+          const info = watchRowInfo(episode);
           return `
-          <div class="episode-item ${downloaded ? "is-downloaded" : ""} ${queued ? "is-queued" : ""}" data-road="${roadIndex}" data-index="${index}">
+          <div class="episode-item ${info.downloaded ? "is-downloaded" : ""} ${info.queued || info.running ? "is-queued" : ""} ${info.running ? "is-downloading" : ""}" data-road="${roadIndex}" data-index="${index}">
             <label class="episode-label" style="display:flex;align-items:center;gap:8px;flex:1;min-width:0">
-              <input type="checkbox" class="watch-episode-check" data-road="${roadIndex}" data-index="${index}" ${downloaded || queued ? "disabled" : ""} />
+              <input type="checkbox" class="watch-episode-check" data-road="${roadIndex}" data-index="${index}" ${info.downloaded || info.running || info.queued ? "disabled" : ""} />
               <span>${esc(road.names[index] || `第${index + 1}集`)}</span>
-              ${downloaded ? '<span class="badge downloaded-badge">✓ 已下载</span>' : queued ? '<span class="badge muted watch-queued-badge">已加入下载</span>' : ""}
+              ${watchBadgeHTML(info)}
             </label>
+            <div class="watch-ep-progress ${info.running ? "is-active" : ""}">${info.running ? watchTaskProgressInner(info.task) : ""}</div>
             <div class="episode-actions">
               <button class="btn small" data-action="watch-play" data-road="${roadIndex}" data-index="${index}">播放</button>
-              ${downloaded
-                ? '<button class="btn small" type="button" disabled title="该集已下载，不能重复下载">已下载</button>'
-                : queued
-                  ? '<button class="btn small" type="button" disabled title="该集已加入下载队列">已加入</button>'
-                  : `<button class="btn small primary" data-action="watch-episode" data-road="${roadIndex}" data-index="${index}">下载</button>`}
+              ${watchDownloadButtonHTML(info, roadIndex, index)}
             </div>
           </div>`;
         }).join("")}</div>
@@ -7105,6 +7712,7 @@
     }
     state.watch.selected = item;
     state.watch.roads = roads;
+    startWatchDownloadPolling();
     state.watch.showAllRoads = false;
     const preferredRoad = Math.max(0, Number(options.roadIndex) || 0);
     const bestRoad = options.roadIndex != null && roads[preferredRoad]
@@ -7156,12 +7764,14 @@
     }
     const local = state.detail.local || {};
     const downloadName = local.bangumi_name || state.watch.name;
+    let task = null;
     try {
-      await api("/api/admin/kazumi/download", {
+      const payload = await api("/api/admin/kazumi/download", {
         method: "POST",
         admin: true,
         body: { rule: item.rule, name: downloadName, bangumi_id: state.detail.subjectId || undefined, title, episode, source },
       });
+      task = payload && payload.task ? payload.task : null;
     } catch (err) {
       const message = err && err.message ? err.message : String(err);
       if (message.includes("已下载完成")) {
@@ -7171,10 +7781,16 @@
       throw err;
     }
     queued.add(episode);
+    if (task) {
+      if (!(state.watch.taskIds instanceof Object)) state.watch.taskIds = {};
+      state.watch.taskIds[episode] = task.id;
+      state.watch.downloadTasks = [...(Array.isArray(state.watch.downloadTasks) ? state.watch.downloadTasks : []), task];
+      startWatchDownloadPolling();
+    }
     markWatchEpisodeQueued(roadIndex, episodeIndex);
     if (options.notify) {
       toast(`已加入下载：${state.watch.name} EP${formatEpisodeNumber(episode)}（${item.rule}）`, "good");
-      showNotice("开始下载", `${downloadName} EP${formatEpisodeNumber(episode)} 已加入下载队列（${item.rule}）。`, "good", { action: "go-files-tasks", label: "查看下载" });
+      showNotice("开始下载", `${downloadName} EP${formatEpisodeNumber(episode)} 已加入下载队列（${item.rule}），进度会实时显示。`, "good", { action: "go-files-tasks", label: "查看下载" });
     }
     return { episode, skipped: false };
   }
@@ -7225,20 +7841,28 @@
     const road = (state.watch.roads || [])[roadIndex] || {};
     const urls = Array.isArray(road.urls) ? road.urls : [];
     const names = Array.isArray(road.names) ? road.names : [];
-    const downloaded = downloadedWatchEpisodeSet();
-    const queued = watchQueuedEpisodeSet();
     const desc = dialog.querySelector("#download-picker-desc");
     if (desc) desc.textContent = `${road.name || `线路 ${roadIndex + 1}`} · 共 ${urls.length} 集；已下载和已在队列中的剧集不可重复选择。`;
     const list = dialog.querySelector("#download-picker-list");
     if (!list) return;
     list.innerHTML = urls.length ? urls.map((url, index) => {
-      const downloadedEp = downloaded.has(watchEpisodeNumber(road, index));
-      const queuedEp = !downloadedEp && queued.has(watchEpisodeNumber(road, index));
+      const info = watchRowInfo(watchEpisodeNumber(road, index));
       const label = names[index] || `第 ${index + 1} 集`;
-      return `<label class="dl-pick-row ${downloadedEp ? "is-downloaded" : ""} ${queuedEp ? "is-queued" : ""}">
-        <input type="checkbox" class="dl-pick-check" data-index="${index}" ${downloadedEp || queuedEp ? "disabled" : ""} />
+      const percent = info.running ? watchTaskPercent(info.task) : 0;
+      const statusText = info.downloaded ? "✓ 已下载"
+        : info.running ? (percent > 0 ? `下载中 ${percent}%` : "下载中")
+          : info.queued ? "已加入下载"
+            : info.failed ? "下载失败，可重试"
+              : "未下载";
+      const statusClass = info.downloaded ? "badge downloaded-badge"
+        : info.running ? "badge warn"
+          : info.queued ? "badge muted"
+            : info.failed ? "badge bad"
+              : "badge muted";
+      return `<label class="dl-pick-row ${info.downloaded ? "is-downloaded" : ""} ${info.queued || info.running ? "is-queued" : ""}">
+        <input type="checkbox" class="dl-pick-check" data-index="${index}" ${info.downloaded || info.running || info.queued ? "disabled" : ""} />
         <span class="grow">${esc(label)}</span>
-        ${downloadedEp ? '<span class="badge downloaded-badge">✓ 已下载</span>' : queuedEp ? '<span class="badge muted">已加入下载</span>' : '<span class="badge muted">未下载</span>'}
+        <span class="${statusClass} dl-pick-status">${esc(statusText)}</span>
       </label>`;
     }).join("") : emptyState("◌", "该线路没有剧集");
     const all = dialog.querySelector("#download-picker-all");
@@ -7252,6 +7876,43 @@
     }
     $$(".dl-pick-check", dialog).forEach((box) => {
       box.onchange = updateDownloadPickerCount;
+    });
+    updateDownloadPickerCount();
+  }
+
+  function updateDownloadPickerProgress() {
+    const dialog = downloadPickerDialog;
+    if (!dialog || !dialog.open) return;
+    const roadIndex = Number(state.downloadPicker.roadIndex) || 0;
+    const road = (state.watch.roads || [])[roadIndex];
+    if (!road || !Array.isArray(road.urls)) return;
+    $$(".dl-pick-row", dialog).forEach((row) => {
+      const box = row.querySelector(".dl-pick-check");
+      const status = row.querySelector(".dl-pick-status");
+      if (!box || !status) return;
+      const index = Number(box.dataset.index);
+      const info = watchRowInfo(watchEpisodeNumber(road, index));
+      const percent = info.running ? watchTaskPercent(info.task) : 0;
+      row.classList.toggle("is-downloaded", !!info.downloaded);
+      row.classList.toggle("is-queued", !!info.queued || !!info.running);
+      box.disabled = !!(info.downloaded || info.running || info.queued);
+      if (box.disabled) box.checked = false;
+      if (info.downloaded) {
+        status.className = "badge downloaded-badge dl-pick-status";
+        status.textContent = "✓ 已下载";
+      } else if (info.running) {
+        status.className = "badge warn dl-pick-status";
+        status.textContent = percent > 0 ? `下载中 ${percent}%` : "下载中";
+      } else if (info.queued) {
+        status.className = "badge muted dl-pick-status";
+        status.textContent = "已加入下载";
+      } else if (info.failed) {
+        status.className = "badge bad dl-pick-status";
+        status.textContent = "下载失败，可重试";
+      } else {
+        status.className = "badge muted dl-pick-status";
+        status.textContent = "未下载";
+      }
     });
     updateDownloadPickerCount();
   }
@@ -7316,6 +7977,247 @@
     if (failed) parts.push(`${failed} 个失败`);
     const message = parts.join("，");
     showNotice(failed ? "批量下载部分完成" : "批量下载已加入队列", message, failed ? "warn" : "good", { action: "go-files-tasks", label: "查看下载" });
+  }
+
+  function detailSourceNames(name) {
+    const subject = state.detail.subject || {};
+    const local = state.detail.local || {};
+    const values = [
+      local.bangumi_name,
+      subject.name,
+      subject.name_cn,
+      name,
+      local.display_name,
+      local.name,
+      ...(Array.isArray(subject.aliases) ? subject.aliases : []),
+      ...(Array.isArray(local.aliases) ? local.aliases : []),
+      ...(Array.isArray(local.custom_aliases) ? local.custom_aliases : []),
+    ];
+    const seen = new Set();
+    const out = [];
+    for (const value of values) {
+      const text = String(value == null ? "" : value).trim();
+      if (!text || seen.has(text)) continue;
+      seen.add(text);
+      out.push(text);
+    }
+    return out;
+  }
+
+  function ensureSourceDownloadDialog() {
+    if (sourceDownloadDialog) return sourceDownloadDialog;
+    const dialog = document.createElement("dialog");
+    dialog.className = "dialog";
+    dialog.innerHTML = `
+      <div class="dialog-card" style="max-width:760px;max-height:88vh;overflow:auto">
+        <button class="modal-close" type="button" data-action="source-download-close" aria-label="关闭">×</button>
+        <h2>数据源下载</h2>
+        <p class="muted small" id="source-download-desc"></p>
+        <div class="toolbar">
+          <div class="searchbox grow"><input id="source-download-keyword" type="search" placeholder="输入番剧名称或别名…" /></div>
+          <button class="btn primary" type="button" data-action="source-download-search">搜索匹配</button>
+        </div>
+        <div class="chips" id="source-download-meta" style="margin-top:10px"></div>
+        <div id="source-download-body" style="margin-top:12px"></div>
+        <div class="dialog-actions" style="align-items:center">
+          <button class="btn small ghost" type="button" data-action="source-pick-all">全选</button>
+          <span class="muted small" id="source-download-count" style="margin-right:auto"></span>
+          <button class="btn ghost" type="button" data-action="source-download-close">关闭</button>
+          <button class="btn primary" type="button" data-action="source-download-selected">下载选中</button>
+        </div>
+      </div>`;
+    dialog.addEventListener("change", (event) => {
+      const box = event.target.closest(".source-pick-check");
+      if (!box) return;
+      const url = box.dataset.url || "";
+      if (!url) return;
+      if (box.checked) state.sourceDownload.selected.add(url);
+      else state.sourceDownload.selected.delete(url);
+      updateSourceDownloadCount();
+    });
+    dialog.addEventListener("input", (event) => {
+      if (event.target && event.target.id === "source-download-keyword") {
+        state.sourceDownload.keyword = event.target.value;
+      }
+    });
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      if (!event.target || event.target.id !== "source-download-keyword") return;
+      event.preventDefault();
+      searchSourceDownloads();
+    });
+    document.body.append(dialog);
+    sourceDownloadDialog = dialog;
+    return dialog;
+  }
+
+  function updateSourceDownloadCount() {
+    if (!sourceDownloadDialog) return;
+    const usable = state.sourceDownload.items.filter((item) => !state.sourceDownload.queued.has(item.download));
+    const count = usable.filter((item) => state.sourceDownload.selected.has(item.download)).length;
+    const label = sourceDownloadDialog.querySelector("#source-download-count");
+    if (label) label.textContent = `已选 ${count} / ${usable.length} 个种子`;
+  }
+
+  function renderSourceDownloadDialog() {
+    const dialog = ensureSourceDownloadDialog();
+    const stateDownload = state.sourceDownload;
+    const desc = dialog.querySelector("#source-download-desc");
+    if (desc) desc.textContent = `使用当前数据源「${stateDownload.sourceLabel || state.source.data_source_name || state.source.data_source || "未知"}」按番剧名称与别名搜索匹配，下载任务会交给已配置的下载器。`;
+    const input = dialog.querySelector("#source-download-keyword");
+    if (input && document.activeElement !== input) input.value = stateDownload.keyword || "";
+    const meta = dialog.querySelector("#source-download-meta");
+    if (meta) {
+      const names = (stateDownload.names || []).slice(0, 5);
+      meta.innerHTML = `<span class="badge muted">匹配名称 ${stateDownload.names.length} 个</span>${names.map((item) => `<span class="badge">${esc(item)}</span>`).join("")}${stateDownload.names.length > names.length ? '<span class="muted small">…</span>' : ""}`;
+    }
+    const body = dialog.querySelector("#source-download-body");
+    if (!body) return;
+    if (stateDownload.loading) {
+      body.innerHTML = `<div class="empty" style="padding:26px 10px"><span class="spin"></span><div class="muted small" style="margin-top:10px">正在搜索数据源…</div></div>`;
+    } else if (stateDownload.error) {
+      body.innerHTML = `<div class="empty" style="padding:26px 10px"><div class="muted" style="margin-bottom:10px">${esc(stateDownload.error)}</div><button class="btn small" type="button" data-action="source-download-search">重试搜索</button></div>`;
+    } else if (!stateDownload.searched) {
+      body.innerHTML = `<div class="empty" style="padding:26px 10px"><div class="muted">输入名称后点击「搜索匹配」，或直接使用上方预填的番剧名称。</div></div>`;
+    } else if (!stateDownload.items.length) {
+      body.innerHTML = `<div class="empty" style="padding:26px 10px"><div class="big">◌</div><div class="muted">没有在当前数据源匹配到种子，可尝试修改名称后重新搜索。</div></div>`;
+    } else {
+      body.innerHTML = `<div class="ep-list">${stateDownload.items.map((item, index) => {
+        const queued = stateDownload.queued.has(item.download);
+        const checked = stateDownload.selected.has(item.download);
+        const subtitle = item.subtitle_group ? `<span class="badge muted">${esc(item.subtitle_group)}</span>` : "";
+        return `<div class="dl-pick-row ${queued ? "is-queued" : ""}">
+          <input type="checkbox" class="source-pick-check" data-index="${index}" data-url="${esc(item.download)}" ${queued ? "disabled" : ""} ${checked ? "checked" : ""} />
+          <span class="grow" style="min-width:0">
+            <span style="display:block;word-break:break-word">${esc(item.title || "未命名种子")}</span>
+            <span class="muted small">EP ${esc(formatEpisodeNumber(item.episode))} · ${esc(formatTime(item.time))}</span>
+            ${subtitle}
+          </span>
+          ${queued ? '<span class="badge muted">已加入下载</span>' : `<button class="btn small" type="button" data-action="source-download-one" data-index="${index}">下载</button>`}
+        </div>`;
+      }).join("")}</div>`;
+    }
+    updateSourceDownloadCount();
+  }
+
+  function openSourceDownloadDialog(name) {
+    const resolved = String(name || detailName() || "").trim();
+    const names = detailSourceNames(resolved);
+    const local = state.detail.local || {};
+    state.sourceDownload = {
+      name: local.bangumi_name || resolved,
+      names,
+      keyword: resolved,
+      items: [],
+      selected: new Set(),
+      queued: new Set(),
+      sourceLabel: state.source.data_source_name || state.source.data_source_label || "",
+      loading: false,
+      error: "",
+      searched: false,
+    };
+    renderSourceDownloadDialog();
+    const dialog = ensureSourceDownloadDialog();
+    openDialog(dialog);
+    searchSourceDownloads();
+  }
+
+  async function searchSourceDownloads() {
+    const stateDownload = state.sourceDownload;
+    const input = sourceDownloadDialog && sourceDownloadDialog.querySelector("#source-download-keyword");
+    const keyword = String((input && input.value) || stateDownload.keyword || "").trim();
+    stateDownload.keyword = keyword;
+    stateDownload.loading = true;
+    stateDownload.error = "";
+    stateDownload.searched = true;
+    stateDownload.items = [];
+    stateDownload.selected.clear();
+    renderSourceDownloadDialog();
+    try {
+      const payload = await api("/api/admin/source/search", {
+        method: "POST",
+        admin: true,
+        body: { names: stateDownload.names, keyword, count: 3 },
+        timeout: 45000,
+      });
+      if (!sourceDownloadDialog || !sourceDownloadDialog.open) return;
+      stateDownload.items = Array.isArray(payload.episodes) ? payload.episodes : [];
+      stateDownload.sourceLabel = payload.data_source_name || payload.data_source_label || stateDownload.sourceLabel;
+      stateDownload.loading = false;
+      renderSourceDownloadDialog();
+    } catch (err) {
+      if (!sourceDownloadDialog || !sourceDownloadDialog.open) return;
+      stateDownload.loading = false;
+      stateDownload.error = err && err.message ? err.message : String(err);
+      renderSourceDownloadDialog();
+    }
+  }
+
+  function selectAllSourceDownloads() {
+    const stateDownload = state.sourceDownload;
+    const usable = stateDownload.items.filter((item) => !stateDownload.queued.has(item.download));
+    const allSelected = usable.length > 0 && usable.every((item) => stateDownload.selected.has(item.download));
+    stateDownload.selected.clear();
+    if (!allSelected) {
+      for (const item of usable) stateDownload.selected.add(item.download);
+    }
+    renderSourceDownloadDialog();
+  }
+
+  async function downloadSourceEpisode(index, options = {}) {
+    const stateDownload = state.sourceDownload;
+    const item = stateDownload.items[Number(index)];
+    if (!item) return false;
+    if (stateDownload.queued.has(item.download)) {
+      if (options.notify) toast("该种子已加入下载队列", "warn");
+      return true;
+    }
+    try {
+      await api("/api/admin/source/download", {
+        method: "POST",
+        admin: true,
+        body: {
+          name: stateDownload.name,
+          title: item.title,
+          episode: item.episode,
+          download: item.download,
+        },
+      });
+      stateDownload.queued.add(item.download);
+      stateDownload.selected.delete(item.download);
+      if (options.notify) toast(`已加入下载：${item.title || "种子"}`, "good", 4800);
+      if (sourceDownloadDialog && sourceDownloadDialog.open) renderSourceDownloadDialog();
+      return true;
+    } catch (err) {
+      if (options.notify || !options.silent) toast(err && err.message ? err.message : String(err), "bad", 6000);
+      return false;
+    }
+  }
+
+  async function downloadSelectedSourceEpisodes() {
+    const stateDownload = state.sourceDownload;
+    const targets = stateDownload.items
+      .map((item, index) => ({ item, index }))
+      .filter(({ item }) => stateDownload.selected.has(item.download) && !stateDownload.queued.has(item.download));
+    if (!targets.length) {
+      toast("请先选择要下载的种子", "warn");
+      return;
+    }
+    showLoading(`正在加入 ${targets.length} 个下载任务…`);
+    let ok = 0;
+    let failed = 0;
+    try {
+      for (const { index } of targets) {
+        if (await downloadSourceEpisode(index, { silent: true })) ok += 1;
+        else failed += 1;
+      }
+    } finally {
+      hideLoading();
+    }
+    if (sourceDownloadDialog && sourceDownloadDialog.open) renderSourceDownloadDialog();
+    const message = [`已加入 ${ok} 个下载任务`];
+    if (failed) message.push(`${failed} 个失败`);
+    showNotice(failed ? "批量下载部分完成" : "下载已加入队列", message.join("，") + "。", failed ? "warn" : "good");
   }
 
   async function downloadWatchEpisodesBatch(roadIndex, all = false) {
@@ -7713,11 +8615,15 @@
     state.activeMirror = (settings || {}).bangumi_mirror || state.mirrors[0] || "";
   }
 
+  function activeDownloadTasks(tasks) {
+    return (Array.isArray(tasks) ? tasks : []).filter((task) => Number(task.status) !== 2);
+  }
+
   function filesTabsHTML() {
     const { tab, tasks, files, rules } = state.files;
     return `
       <div class="chips settings-files-tabs">
-        <button class="chip ${tab === "tasks" ? "active" : ""}" data-action="files-tab" data-tab="tasks">下载任务 <span class="badge muted">${tasks.length}</span></button>
+        <button class="chip ${tab === "tasks" ? "active" : ""}" data-action="files-tab" data-tab="tasks">下载任务 <span class="badge muted">${activeDownloadTasks(tasks).length}</span></button>
         <button class="chip ${tab === "download" ? "active" : ""}" data-action="files-tab" data-tab="download">下载设置</button>
         <button class="chip ${tab === "files" ? "active" : ""}" data-action="files-tab" data-tab="files">媒体文件 <span class="badge muted">${files.length}</span></button>
         <button class="chip ${tab === "installed" ? "active" : ""}" data-action="files-tab" data-tab="installed">已安装规则 <span class="badge muted">${rules.length}</span></button>
@@ -7808,7 +8714,8 @@
   }
 
   function tasksTemplate(tasks) {
-    if (!tasks.length) return emptyState("⇣", "还没有 Kazumi 下载任务");
+    tasks = activeDownloadTasks(tasks);
+    if (!tasks.length) return emptyState("⇣", "还没有正在进行的下载任务");
     const groups = groupedTasks(tasks);
     const counts = tasks.reduce((acc, task) => {
       const status = Number(task.status);
@@ -7987,7 +8894,7 @@
   function filesTemplate(files) {
     if (!files.length) return emptyState("▤", "Kazumi 下载目录还是空的");
     const groups = groupedMediaFiles(files);
-    return `<div class="panel"><div class="panel-head"><h2>媒体文件</h2><span class="badge muted">${groups.length} 部番剧</span><span class="badge muted">${files.length} 集</span><div class="spacer"></div><span class="muted small">同名番剧已合并，点击展开选集</span></div><div class="media-groups">${groups.map((group) => {
+    return `<div class="panel"><div class="panel-head"><h2>媒体文件</h2><span class="badge muted">${groups.length} 部番剧</span><span class="badge muted">${files.length} 集</span><div class="spacer"></div><span class="muted small">同名番剧已合并，点击展开选集</span><button class="btn small primary" data-action="cache-all-danmaku">一键更新/下载弹幕</button></div><div class="media-groups">${groups.map((group) => {
       const cover = coverURL(group.cover);
       const latestEpisode = group.latest ? mediaFileEpisode(group.latest) : 0;
       const fallback = esc(String(group.title).slice(0, 1) || "▤");
@@ -8204,6 +9111,71 @@
     toast("文件已删除", "good");
     await loadFiles();
     renderFilesContent(true);
+  }
+
+  // One-click danmaku for the whole media library: missing caches are
+  // downloaded and existing caches are refreshed. Requests run sequentially so
+  // a large library does not hammer the danmaku API all at once.
+  async function cacheAllFileDanmaku() {
+    if (cacheAllDanmakuRunning) {
+      toast("弹幕任务正在进行中", "warn");
+      return;
+    }
+    const files = Array.isArray(state.files.files) ? state.files.files : [];
+    if (!files.length) {
+      toast("媒体目录还没有文件", "warn");
+      return;
+    }
+    const items = [];
+    for (const group of groupedMediaFiles(files)) {
+      for (const file of group.files) {
+        items.push({
+          file,
+          name: file.bangumi_name || group.title || file.name || "",
+          subjectId: Number(file.bangumi_id) || Number(group.subjectId) || 0,
+          episode: mediaFileEpisode(file),
+        });
+      }
+    }
+    if (!items.length) return;
+    const uncached = items.filter((item) => !item.file.danmaku_cached).length;
+    const cached = items.length - uncached;
+    if (!confirm(`将为 ${items.length} 集媒体文件下载/更新弹幕。\n\n未缓存 ${uncached} 集，已缓存 ${cached} 集将更新。\n可能耗时较长，是否继续？`)) return;
+    cacheAllDanmakuRunning = true;
+    const snapshot = captureScrollPosition();
+    let ok = 0;
+    let failed = 0;
+    try {
+      for (let index = 0; index < items.length; index++) {
+        const item = items[index];
+        const label = item.file.title || item.file.name || item.file.path;
+        showLoading(`正在更新弹幕 ${index + 1}/${items.length}：${label}`);
+        try {
+          const payload = await api("/api/admin/kazumi/danmaku/cache", {
+            method: "POST",
+            body: {
+              path: item.file.path,
+              name: item.name,
+              bangumi_id: item.subjectId,
+              episode: item.episode,
+            },
+            admin: true,
+            timeout: 35000,
+          });
+          markFileDanmakuCached(item.file.path, Number(payload && payload.count) || 0);
+          ok++;
+        } catch (_) {
+          failed++;
+        }
+      }
+    } finally {
+      cacheAllDanmakuRunning = false;
+      hideLoading();
+    }
+    renderFilesContent(true, snapshot);
+    const parts = [`成功 ${ok} 集`];
+    if (failed) parts.push(`失败 ${failed} 集`);
+    showNotice(failed ? "弹幕更新部分完成" : "弹幕更新完成", parts.join("，"), failed ? "warn" : "good");
   }
 
   let editingRuleName = "";
@@ -8613,7 +9585,8 @@
       api("/api/index/index"),
       api("/api/admin/http/settings", { admin: true }),
       api("/api/admin/openlist", { admin: true }),
-    ]).then(([syncRes, webdavRes, kazumiRes, indexRes, mcpRes, openListRes]) => {
+      api("/api/admin/source", { admin: true }),
+    ]).then(([syncRes, webdavRes, kazumiRes, indexRes, mcpRes, openListRes, sourceRes]) => {
       if (state.route !== "settings") return;
       const sync = syncRes.status === "fulfilled" ? syncRes.value : {};
       const webdavStatus = webdavRes.status === "fulfilled" ? webdavRes.value : {};
@@ -8623,10 +9596,11 @@
       const openListStatus = openListRes.status === "fulfilled" ? openListRes.value : {};
       state.openlist.status = openListStatus;
       state.openlist.statusLoaded = openListRes.status === "fulfilled";
+      state.source = sourceRes.status === "fulfilled" ? sourceRes.value : state.source;
       state.version = indexPayload.version || state.version;
       state.mirrors = [...(kazumiSettings.bangumi_mirrors || state.mirrors || [])];
       state.activeMirror = kazumiSettings.bangumi_mirror || state.mirrors[0] || "";
-      view.innerHTML = renderSettingsHTML(sync, webdavStatus, kazumiSettings, { checking: true }, state.mcp, openListStatus);
+      view.innerHTML = renderSettingsHTML(sync, webdavStatus, kazumiSettings, { checking: true }, state.mcp, openListStatus, state.source);
       setSettingsSection(state.settingsSection, false);
       renderSettingsFilesSection();
       upgradeRequest.then((upgradeStatus) => {
@@ -8683,7 +9657,7 @@
           withPreservedScroll(scroll);
         }
         const count = document.querySelector('[data-action="files-tab"][data-tab="tasks"] .badge');
-        if (count) count.textContent = String(state.files.tasks.length);
+        if (count) count.textContent = String(activeDownloadTasks(state.files.tasks).length);
       } catch (_) {}
     }, 3000);
   }
@@ -8735,6 +9709,7 @@
 
   const SETTINGS_SECTIONS = [
     { id: "sync", label: "同步与镜像", desc: "Bangumi 追番、WebDAV 与镜像加速", group: "应用", icon: "cloud" },
+    { id: "source", label: "数据源", desc: "切换番剧资源站并用于详情页搜索下载", group: "应用", icon: "source" },
     { id: "history", label: "历史记录", desc: "继续播放、搜索与清理观看记录", group: "应用", icon: "history" },
     { id: "openlist", label: "OpenList 网盘", desc: "连接网盘、浏览文件与自动匹配追番", group: "资源", icon: "cloud" },
     { id: "files", label: "Kazumi 文件", desc: "下载任务、媒体与规则管理", group: "资源", icon: "folder" },
@@ -8743,6 +9718,7 @@
   ];
   const SETTINGS_ICONS = {
     cloud: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 6 20h13a5 5 0 0 0 .35-9.96zM19 18H6a4 4 0 0 1-.33-7.98l1.06-.09.5-.93A5.5 5.5 0 0 1 12 6a5.49 5.49 0 0 1 5.36 4.28l.24 1.17 1.19.08A3 3 0 0 1 19 18z"/></svg>',
+    source: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v3H4V5zm0 5h16v4H4v-4zm0 6h10v3H4v-3zm12 0h4v3h-4v-3z"/></svg>',
     history: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6a7 7 0 1 1 2.05 4.95l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></svg>',
     folder: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2zM4 6h5.17l2 2H20v10H4V6z"/></svg>',
     update: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 0 0-7.9 7h2.02A6 6 0 1 1 12 18c-1.66 0-3.14-.69-4.22-1.78L11 13H4v7l2.34-2.34A8 8 0 1 0 17.65 6.35z"/></svg>',
@@ -8786,7 +9762,7 @@
     }
   }
 
-  function renderSettingsHTML(sync = {}, webdavStatus = {}, kazumiSettings = {}, upgradeStatus = {}, mcpStatus = {}, openListStatus = {}) {
+  function renderSettingsHTML(sync = {}, webdavStatus = {}, kazumiSettings = {}, upgradeStatus = {}, mcpStatus = {}, openListStatus = {}, sourceStatus = {}) {
     const active = normalizeSettingsSection(state.settingsSection);
     return `
       <div class="settings-layout">
@@ -8857,6 +9833,35 @@
                 </div>
                 <p class="muted small" id="mirror-result" style="margin-bottom:0"></p>
               </div>
+            </section>
+          </section>
+
+          <section class="settings-section" data-settings-section="source">
+            <section class="panel" id="settings-source">
+              <div class="panel-head">
+                <h2>数据源</h2>
+                <span class="badge ${sourceStatus.data_source ? "good" : "muted"}">${esc(sourceStatus.data_source_name || sourceStatus.data_source_label || "未设置")}</span>
+                <div class="spacer"></div>
+                <span class="muted small">下载器：${esc(sourceStatus.download_delegate || "-")}</span>
+              </div>
+              <p class="muted small">番剧详情页会使用当前数据源按番剧名称与别名搜索匹配种子，并交给已配置的下载器下载。</p>
+              <div class="list">
+                ${(sourceStatus.sites || []).map((site) => {
+                  const active = site.id === sourceStatus.data_source;
+                  return `<div class="row ${active ? "mirror-active" : ""}">
+                    <div class="grow">
+                      <div class="title">${esc(site.name || site.id)}${active ? ' <span class="badge good">当前使用</span>' : ""}</div>
+                      <div class="sub mono">${esc(site.label || site.id)}</div>
+                    </div>
+                    <div class="actions">
+                      ${active
+                        ? '<span class="badge good">已启用</span>'
+                        : `<button class="btn small" data-action="save-source" data-id="${esc(site.id)}">切换</button>`}
+                    </div>
+                  </div>`;
+                }).join("") || '<div class="muted small">暂无可用数据源</div>'}
+              </div>
+              <p class="muted small" style="margin-bottom:0;color:#a15c00">切换数据源会清空当前数据源下的番剧缓存、订阅、字幕组与下载记录（与命令行 <span class="mono">uani source</span> 行为一致），请谨慎操作。</p>
             </section>
           </section>
 
@@ -8974,6 +9979,31 @@
       toast(result.mcp_enabled ? "MCP 已启动" : "MCP 已关闭", "good");
     } catch (err) {
       if (!(err && err.cancelled)) toast(err.message || String(err), "bad", 6000);
+    } finally {
+      hideLoading();
+    }
+  }
+
+  async function saveDataSource(id) {
+    const target = String(id || "").trim();
+    if (!target || target === state.source.data_source) return;
+    const site = (state.source.sites || []).find((item) => item.id === target);
+    const label = site ? (site.name || site.label || target) : target;
+    if (!confirm(`切换到数据源「${label}」会清空当前数据源下的番剧缓存、订阅、字幕组与下载记录。\n\n确定继续吗？`)) return;
+    showLoading(`正在切换数据源到 ${label}…`);
+    try {
+      const payload = await api("/api/admin/source", {
+        method: "PATCH",
+        body: { data_source: target },
+        admin: true,
+      });
+      state.source = payload;
+      state.subscriptions = [];
+      state.calendar = {};
+      toast(`数据源已切换为 ${payload.data_source_name || label}`, "good", 5000);
+      await renderSettings();
+    } catch (err) {
+      if (!(err && err.cancelled)) toast(err.message || String(err), "bad", 7000);
     } finally {
       hideLoading();
     }
@@ -9256,7 +10286,7 @@
   imageDialog.addEventListener("click", (event) => {
     if (event.target === imageDialog) closeDialog(imageDialog);
   });
-  modal.addEventListener("close", () => { stopVideoPlayback(); modalBody.classList.remove("player-mode"); modal.classList.remove("player-mode"); });
+  modal.addEventListener("close", () => { stopVideoPlayback(); stopWatchDownloadPolling(); modalBody.classList.remove("player-mode"); modal.classList.remove("player-mode"); });
   document.getElementById("token-chip").addEventListener("click", openTokenDialog);
   const tokenChipTop = document.getElementById("token-chip-top");
   if (tokenChipTop) tokenChipTop.addEventListener("click", openTokenDialog);
