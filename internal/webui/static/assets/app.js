@@ -3,8 +3,6 @@
   "use strict";
 
   const view = document.getElementById("view");
-  const titleEl = document.getElementById("page-title");
-  const subtitleEl = document.getElementById("page-subtitle");
   const actionsEl = document.getElementById("topbar-actions");
   const toastStack = document.getElementById("toast-stack");
   const tokenDialog = document.getElementById("token-dialog");
@@ -64,7 +62,7 @@
       refreshing: "",
       collectionsLoaded: false,
     },
-    recommend: { tag: "", query: "", subjects: [], cache: {}, categoriesLoaded: false, exhausted: false, loadingMore: false, observer: null },
+    recommend: { tag: "", query: "", subjects: [], cache: {}, categoriesLoaded: false, exhausted: false, loadingMore: false, observer: null, searchOpen: false },
     search: {
       filter: { keyword: "", tags: [], sort: "heat", season: "", dateRange: null, rankRange: null, scoreRange: null, weekdays: [] },
       submitted: null,
@@ -119,6 +117,8 @@
   let floatingMenu = null;
   let danmakuSourceDialog = null;
   let downloadPickerDialog = null;
+  let watchDialog = null;
+  let watchBody = null;
   let sourceDownloadDialog = null;
   let followUpdateDialog = null;
   let watchDownloadTimer = null;
@@ -128,13 +128,13 @@
   let navLabelTimer = null;
 
   const routes = {
-    subscriptions: { title: "追番", subtitle: "收藏管理、搜索、排序与追番状态同步", render: renderSubscriptions },
-    calendar: { title: "放送日历", subtitle: "本季度正在更新的番剧时间表", render: renderCalendar },
-    timeline: { title: "时间表", subtitle: "Bangumi 番剧放送时间表（支持往季）", render: renderKazumiTimeline },
-    recommend: { title: "推荐", subtitle: "Bangumi 热门与高分番剧", render: renderKazumiRecommend },
-    openlist: { title: "网盘", subtitle: "浏览 OpenList 中的番剧并直接播放", render: renderOpenListPage },
-    search: { title: "番剧搜索", subtitle: "按名称和条件查找 Bangumi 番剧", render: renderSearchPage },
-    settings: { title: "设置", subtitle: "管理令牌、同步、历史记录、运行信息与 Kazumi 文件", render: renderSettings },
+    subscriptions: { render: renderSubscriptions },
+    calendar: { render: renderCalendar },
+    timeline: { render: renderKazumiTimeline },
+    recommend: { render: renderKazumiRecommend },
+    openlist: { render: renderOpenListPage },
+    search: { render: renderSearchPage },
+    settings: { render: renderSettings },
   };
 
   // ---------- helpers ----------
@@ -339,7 +339,10 @@
     if (event.target.closest("[data-action='subscription-sort'],[data-action='subscription-status']")) return;
     closeFloatingMenu();
   }, true);
-  window.addEventListener("resize", closeFloatingMenu);
+  window.addEventListener("resize", () => {
+    closeFloatingMenu();
+    if (state.route === "timeline") syncTimelineStickyTop();
+  });
   window.addEventListener("scroll", closeFloatingMenu, true);
 
   let loadingTimer = null;
@@ -400,22 +403,57 @@
     });
   }
 
+  let detailScrollY = 0;
+  let detailScrollLocked = false;
+  let restoreDetailScrollOnClose = true;
+  function lockDetailScroll(savedY) {
+    if (detailScrollLocked) return;
+    detailScrollY = typeof savedY === "number"
+      ? savedY
+      : (window.scrollY || document.documentElement.scrollTop || 0);
+    document.body.classList.add("detail-scroll-lock");
+    document.documentElement.classList.add("detail-scroll-lock");
+    detailScrollLocked = true;
+  }
+  function unlockDetailScroll(restore = true) {
+    if (!detailScrollLocked) return;
+    document.body.classList.remove("detail-scroll-lock");
+    document.documentElement.classList.remove("detail-scroll-lock");
+    detailScrollLocked = false;
+    if (!restore) return;
+    const y = detailScrollY;
+    // overflow:hidden clamps the document to the top; put the list back where
+    // the user left it when they close the detail page.
+    requestAnimationFrame(() => window.scrollTo(0, y));
+  }
   function openDialog(dialog) {
     if (!dialog) return;
     if (dialog === modal && !modalBody.querySelector("#player-video")) stopVideoPlayback();
     if (dialog.open) return;
     try {
-      if (typeof dialog.showModal === "function") dialog.showModal();
+      // The detail page behaves like a routed page: open it non-modally so the
+      // left navigation rail stays visible and clickable.
+      const pageLike = dialog === modal && (dialog.classList.contains("detail-fullscreen") || dialog.classList.contains("player-immersive"));
+      // Capture the list position before opening: the :has() scroll lock kicks
+      // in as soon as the dialog gets [open], which resets the document to 0.
+      const savedY = pageLike ? (window.scrollY || document.documentElement.scrollTop || 0) : 0;
+      if (pageLike && typeof dialog.show === "function") dialog.show();
+      else if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
+      // A non-modal dialog does not lock the document behind it, so lock it
+      // explicitly: otherwise the page underneath still scrolls/swipes.
+      if (pageLike) lockDetailScroll(savedY);
     } catch (_) {
       try { dialog.setAttribute("open", ""); } catch (e) {}
     }
   }
   function closeDialog(dialog) {
     if (dialog === modal) {
+      const wasPage = dialog.classList.contains("detail-fullscreen") || dialog.classList.contains("player-immersive");
       stopVideoPlayback();
-      modalBody.classList.remove("player-mode");
-      modal.classList.remove("player-mode");
+      modalBody.classList.remove("player-mode", "player-immersive");
+      modal.classList.remove("player-mode", "player-immersive", "detail-fullscreen", "picker-mode");
+      if (wasPage) unlockDetailScroll(restoreDetailScrollOnClose);
     }
     if (typeof dialog.close === "function") dialog.close();
     else dialog.removeAttribute("open");
@@ -498,6 +536,7 @@
   }
 
   const HISTORY_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6a7 7 0 1 1 2.05 4.95l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></svg>';
+  const SEARCH_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>';
 
   const MANAGE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a.996.996 0 0 0 0-1.41l-2.34-2.34a.996.996 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>';
 
@@ -550,6 +589,16 @@
         closeDialog(modal);
         await renderRoute(true);
         break;
+      case "toggle-recommend-search": {
+        state.recommend.searchOpen = !state.recommend.searchOpen;
+        const row = document.getElementById("recommend-search-row");
+        const input = document.getElementById("recommend-search");
+        if (row) row.hidden = !state.recommend.searchOpen;
+        target.classList.toggle("is-active", state.recommend.searchOpen);
+        target.setAttribute("aria-expanded", state.recommend.searchOpen ? "true" : "false");
+        if (state.recommend.searchOpen && input) setTimeout(() => { try { input.focus(); } catch (_) {} }, 20);
+        break;
+      }
       case "go-history":
         openHistoryPage();
         break;
@@ -661,6 +710,9 @@
       case "watch-online":
         await startWatchingOnline(target.dataset.name);
         break;
+      case "watch-close":
+        closeWatchDialog();
+        break;
       case "open-kazumi-subject": {
         const id = Number(target.dataset.id);
         const index = Number(target.dataset.cardIndex);
@@ -708,6 +760,13 @@
       case "detail-tab":
         await switchDetailTab(target.dataset.tab);
         break;
+      case "detail-summary-toggle": {
+        const card = document.getElementById("detail-summary");
+        if (!card) break;
+        const collapsed = card.classList.toggle("collapsed");
+        target.textContent = collapsed ? "展开" : "收起";
+        break;
+      }
       case "detail-nav":
         await navigateDetail(Number(target.dataset.delta || 0));
         break;
@@ -838,7 +897,8 @@
       case "watch-select-road": {
         const road = Number(target.dataset.road);
         const checked = !!target.checked;
-        $$(".watch-episode-check", modalBody).forEach((box) => {
+        if (!watchBody) break;
+        $$(".watch-episode-check", watchBody).forEach((box) => {
           if (Number(box.dataset.road) === road && !box.disabled) box.checked = checked;
         });
         break;
@@ -867,10 +927,20 @@
         break;
       case "player-back":
         stopVideoPlayback();
-        modalBody.classList.remove("player-mode");
-        modal.classList.remove("player-mode");
+        modalBody.classList.remove("player-mode", "player-immersive");
+        modal.classList.remove("player-mode", "player-immersive", "picker-mode");
         if (state.playerContext && state.playerContext.kind === "online") {
           state.playerContext = null;
+          // Bring the detail page back underneath the centered source popup,
+          // so closing the popup returns to the show instead of the main page.
+          if (state.detail) {
+            if (!modal.open) openDialog(modal);
+            modal.classList.add("detail-fullscreen");
+            renderDetail();
+          } else {
+            closeDialog(modal);
+          }
+          openWatchDialog();
           renderWatch();
         } else if (state.playerContext && state.playerContext.kind === "files") {
           state.playerContext = null;
@@ -878,6 +948,11 @@
         } else if (state.playerContext && state.playerContext.kind === "openlist") {
           state.playerContext = null;
           closeDialog(modal);
+        } else if (state.playerContext && state.playerContext.kind === "local" && state.detail) {
+          state.playerContext = null;
+          if (!modal.open && !modal.hasAttribute("open")) openDialog(modal);
+          modal.classList.add("detail-fullscreen");
+          renderDetail();
         } else if (state.playerContext && state.detail && state.detail.local) renderLocalWatch();
         else closeDialog(modal);
         break;
@@ -1078,10 +1153,13 @@
         saveSearchHistory([]);
         renderSearchIdle();
         break;
+      case "recommend-picker":
+        openRecommendPicker();
+        break;
       case "recommend-tag":
+        closeDialog(modal);
         state.recommend.tag = target.dataset.tag || "";
         state.recommend.exhausted = false;
-        $$("#view [data-action='recommend-tag']").forEach((chip) => chip.classList.toggle("active", (chip.dataset.tag || "") === state.recommend.tag));
         await loadRecommendations(state.recommend.query || "", false);
         break;
       case "recommend-more":
@@ -1348,11 +1426,22 @@
   }
 
   async function renderRoute(force = false) {
+    // Leaving the detail page or player through the nav rail closes it first.
+    if (modal.open && (modal.classList.contains("detail-fullscreen") || modal.classList.contains("player-mode"))) {
+      restoreDetailScrollOnClose = false;
+      closeDialog(modal);
+      restoreDetailScrollOnClose = true;
+    }
     state.route = currentRoute();
+    view.classList.toggle("view-flush", state.route === "recommend" || state.route === "timeline");
     if (state.route !== "settings") state.history.manage = false;
     const route = routes[state.route];
-    titleEl.textContent = route.title;
-    subtitleEl.textContent = route.subtitle;
+    const leadEl = document.getElementById("topbar-lead");
+    if (leadEl) leadEl.innerHTML = "";
+    const routeTitles = { subscriptions: "追番", calendar: "放送日历" };
+    if (leadEl && routeTitles[state.route]) {
+      leadEl.innerHTML = `<h1 class="topbar-route-title">${esc(routeTitles[state.route])}</h1>`;
+    }
     setActions("");
     $$(".nav-item, .nav-search").forEach((item) => item.classList.toggle("active", item.dataset.route === state.route || (state.route === "openlist" && item.dataset.route === "subscriptions")));
     sidebar.classList.remove("open");
@@ -1582,7 +1671,10 @@
       if (index < total) requestAnimationFrame(step);
     };
     grid.innerHTML = "";
-    requestAnimationFrame(step);
+    // Render the first chunk synchronously so observers/height calculations
+    // never see an empty grid (which used to trigger an immediate "load more"
+    // and duplicate the first page of posters).
+    step();
   }
 
   function renderSubscriptionBody() {
@@ -2093,6 +2185,12 @@
   }
 
   document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !modal.open) return;
+    if (!modal.classList.contains("detail-fullscreen") || modal.classList.contains("player-immersive")) return;
+    closeDialog(modal);
+  });
+
+  document.addEventListener("keydown", (event) => {
     if (!imageDialog || !imageDialog.open) return;
     if (event.key === "ArrowLeft") { event.preventDefault(); stepImage(-1); }
     else if (event.key === "ArrowRight") { event.preventDefault(); stepImage(1); }
@@ -2190,7 +2288,7 @@
         maxNumber = Math.max(maxNumber, number);
       }
     });
-    const subjectTotal = Math.floor(Number(context.total) || Number(state.detail.subject && state.detail.subject.eps) || 0);
+    const subjectTotal = Math.floor(Number(context.total) || Number(state.detail && state.detail.subject && state.detail.subject.eps) || 0);
     const minNumber = map.size ? Math.min(...map.keys()) : 1;
     const start = subjectTotal > 0 && minNumber > subjectTotal ? minNumber : 1;
     const total = subjectTotal > 0 ? subjectTotal : Math.max(maxNumber, episodes.length);
@@ -2524,11 +2622,13 @@
 
   function onlinePlayerContext(roadIndex, episodeIndex, episodeNumber) {
     const source = state.watch.selected || {};
+    const detail = state.detail || {};
+    const detailSubject = detail.subject || {};
     return {
       kind: "online",
       name: state.watch.name || "",
-      displayName: state.watch.displayName || (state.detail.subject && (state.detail.subject.name_cn || state.detail.subject.name)) || state.watch.name || "",
-      cover: state.watch.cover || (state.detail.subject && state.detail.subject.images && (state.detail.subject.images.large || state.detail.subject.images.common)) || "",
+      displayName: state.watch.displayName || (detailSubject.name_cn || detailSubject.name) || state.watch.name || "",
+      cover: state.watch.cover || (detailSubject.images && (detailSubject.images.large || detailSubject.images.common)) || "",
       rule: source.rule || "",
       sourceName: source.name || "",
       animeSource: source.source || "",
@@ -2841,9 +2941,16 @@
 
   function openPlayer(path, title, absolute = false, context = null) {
     stopVideoPlayback();
+    modal.classList.remove("detail-fullscreen");
     modalBody.classList.add("player-mode");
     modal.classList.add("player-mode");
     state.playerContext = context && (context.kind === "online" || Array.isArray(context.episodes)) ? context : null;
+    const online = !!(state.playerContext && state.playerContext.kind === "online");
+    // Both local and online playback use the full-bleed player layout so the
+    // video always fills the available frame (the left nav rail stays visible).
+    modalBody.classList.add("player-immersive");
+    modal.classList.add("player-immersive");
+    if (online) startWatchDownloadPolling();
     const prefs = playerPrefs();
     const episodeLabel = playerEpisodeLabel(title);
     const episodeBadge = episodeLabel ? `<span class="badge good">${esc(episodeLabel)}</span>` : "";
@@ -2866,7 +2973,7 @@
     modalBody.innerHTML = `
       <div class="player-page">
         <div class="player-page-head">
-          <button class="btn small" type="button" data-action="player-back">← 返回</button>
+          <button class="btn small" type="button" data-action="player-back" aria-label="返回" title="返回">←</button>
           <div class="player-head-info">
             <h2>${esc(title || "播放")}</h2>
             <div class="player-head-badges">${episodeBadge}${contextBadge}</div>
@@ -4492,6 +4599,8 @@
         toast("该记录缺少本地文件路径，无法继续播放", "warn");
         return;
       }
+      // Offline history playback is self-contained; drop any stale detail.
+      state.detail = null;
       const label = formatEpisodeNumber(item.episode || 1);
       const context = {
         kind: "local",
@@ -4512,6 +4621,9 @@
       toast("该在线记录缺少来源信息，请重新搜索在线资源", "warn");
       return;
     }
+    // Resuming from history has no detail page behind it. Clear leftover
+    // detail state so player back returns to the source popup cleanly.
+    state.detail = null;
     state.watch = {
       name: item.bangumi_name || historyTitle(item),
       subjectId: Number(item.subject_id) || 0,
@@ -4532,7 +4644,8 @@
       downloadTasks: [],
       taskIds: {},
     };
-    openDialog(modal);
+    openWatchDialog();
+    renderWatch();
     await switchWatchSource(0, {
       episodeIndex: Math.max(0, Number(item.episode_index) || 0),
       roadIndex: Math.max(0, Number(item.road) || 0),
@@ -4901,6 +5014,23 @@
     );
   }
 
+  // Poster card used by the popular/tag page. Mirrors KazumiWeb's
+  // buildPosterCard: tall cover with the title underneath, no card chrome.
+  function posterCard(item, index = -1) {
+    const name = item.name_cn || item.name || "未知番剧";
+    const cover = coverURL(item.cover);
+    const downloaded = downloadedEpisodeCount(item);
+    return `
+      <article class="poster-card" data-action="open-kazumi-subject" data-id="${esc(item.id)}" data-card-index="${index}">
+        <div class="poster-cover-wrap">
+          <div class="poster-cover-fallback">${esc(name.slice(0, 1))}</div>
+          ${coverImgTag(cover, name, "poster-cover", "", index >= 0 && index < 12)}
+          ${downloaded ? `<span class="cover-download-badge">已下载 ${downloaded} 集</span>` : ""}
+        </div>
+        <div class="poster-name">${esc(name)}</div>
+      </article>`;
+  }
+
   function kazumiCard(item, index = -1) {
     const name = item.name_cn || item.name || "未知番剧";
     const cover = coverURL(item.cover);
@@ -4923,8 +5053,8 @@
       </article>`;
   }
 
-  // BangumiTimelineCard: horizontal card with an 88px cover, episode/tag
-  // metadata, a rating pill and an "在追" bookmark, matching KazumiWeb.
+  // BangumiTimelineCard: poster card matching the recommend/calendar covers,
+  // with episode/tag metadata, a rating pill and an "在追" bookmark.
   let timelineStatusSets = { watching: new Set(), watched: new Set(), abandoned: new Set() };
 
   function timelineCard(item, index = -1) {
@@ -4947,21 +5077,18 @@
     const downloaded = downloadedEpisodeCount(item);
     const watchers = Number(item.watchers || 0);
     return `
-      <article class="tl-card" data-action="open-kazumi-subject" data-id="${esc(item.id)}" data-card-index="${index}">
-        <div class="tl-cover-wrap">
-          <div class="tl-cover-fallback">${esc(name.slice(0, 1))}</div>
-          ${coverImgTag(cover, name, "tl-cover", "", index >= 0 && index < 8)}
+      <article class="poster-card tl-poster-card" data-action="open-kazumi-subject" data-id="${esc(item.id)}" data-card-index="${index}">
+        <div class="poster-cover-wrap">
+          <div class="poster-cover-fallback">${esc(name.slice(0, 1))}</div>
+          ${coverImgTag(cover, name, "poster-cover", "", index >= 0 && index < 12)}
           ${downloaded ? `<span class="cover-download-badge">已下载 ${downloaded} 集</span>` : ""}
         </div>
-        <div class="tl-body">
-          <div class="tl-title">${esc(name)}</div>
-          ${metaText ? `<div class="tl-meta">${esc(metaText)}</div>` : ""}
-          <div class="tl-foot">
-            <span class="badge ${badgeClass}">${esc(scoreText)}</span>
-            ${watching ? '<span class="badge good">在追</span>' : ""}
-            <span class="spacer"></span>
-            ${watchers > 0 ? `<span class="muted small">${watchers.toLocaleString("zh-CN")} 人关注</span>` : ""}
-          </div>
+        <div class="poster-name">${esc(name)}</div>
+        ${metaText ? `<div class="tl-poster-sub">${esc(metaText)}</div>` : ""}
+        <div class="tl-poster-meta">
+          <span class="badge ${badgeClass}">${esc(scoreText)}</span>
+          ${watching ? '<span class="badge good">在追</span>' : ""}
+          ${watchers > 0 ? `<span class="muted">${watchers.toLocaleString("zh-CN")} 人关注</span>` : ""}
         </div>
       </article>`;
   }
@@ -5026,7 +5153,7 @@
   }
 
   async function renderKazumiTimeline(force = false) {
-    setActions(`<button class="btn" data-action="refresh">刷新</button><button class="btn" data-action="kazumi-browse-refresh">更新缓存</button><button class="btn" data-action="export-browse-cache">导出缓存</button><button class="btn" data-action="import-browse-cache">导入缓存</button><button class="btn" data-action="kazumi-browse-clear">清除缓存</button>`);
+    setActions(`<button class="btn" id="timeline-sort-btn" data-action="timeline-options">${esc(timelineSortLabel(state.timeline.sort))}</button><button class="btn" data-action="refresh">刷新</button><button class="btn" data-action="kazumi-browse-refresh">更新缓存</button><button class="btn" data-action="export-browse-cache">导出缓存</button><button class="btn" data-action="import-browse-cache">导入缓存</button><button class="btn" data-action="kazumi-browse-clear">清除缓存</button>`);
     if (!state.timeline.season) state.timeline.season = seasonKeyOf();
     loadTimelineCollections();
     const key = state.timeline.season;
@@ -5089,11 +5216,33 @@
     });
   }
 
+  function syncTimelineStickyTop() {
+    const topbar = document.querySelector(".topbar");
+    const height = topbar ? Math.round(topbar.getBoundingClientRect().height) : 0;
+    document.documentElement.style.setProperty("--timeline-sticky-top", `${height}px`);
+  }
+
+  function renderTimelineLead(key) {
+    const lead = document.getElementById("topbar-lead");
+    if (!lead) return;
+    lead.innerHTML = `
+      <div class="season-head" data-action="timeline-season-picker" title="切换季度">
+        <h2 class="season-name">${esc(seasonLabel(key))}</h2>
+        <button class="season-expand" type="button" data-action="timeline-season-picker" aria-label="切换季度">⌄</button>
+      </div>`;
+  }
+
   function renderTimelineContent() {
     const key = state.timeline.season || seasonKeyOf();
     const days = state.timeline.days || [];
+    renderTimelineLead(key);
+    syncTimelineStickyTop();
     timelineStatusSets = timelineCollectionSets();
     const filterCount = timelineFilterCount();
+    const sortButton = document.getElementById("timeline-sort-btn");
+    if (sortButton) {
+      sortButton.innerHTML = `${esc(timelineSortLabel(state.timeline.sort))}${filterCount ? ` <span class="badge">${filterCount}</span>` : ""}`;
+    }
     if (state.timeline.loading && !days.length) {
       view.innerHTML = `<section class="panel"><div class="empty"><div class="big"><span class="spin"></span></div><div>正在加载时间表…</div></div></section>`;
       return;
@@ -5120,19 +5269,10 @@
       ? `<div class="empty"><div class="big">▽</div><div>没有符合筛选的番剧</div><div style="margin-top:12px"><button class="btn" data-action="timeline-clear-filters">清除筛选</button></div></div>`
       : emptyState("◌", "这一天暂无放送");
     view.innerHTML = `
-      <section class="panel">
-        <div class="panel-head timeline-head">
-          <div class="timeline-title">
-            <h2>${esc(seasonLabel(key))}</h2>
-            <div class="muted small">${esc(seasonMonths(key))} · 每周放送 · 今天 ${esc(currentDateLabel())}</div>
-          </div>
-          <div class="spacer"></div>
-          <button class="btn" data-action="timeline-options">${esc(timelineSortLabel(state.timeline.sort))}${filterCount ? ` <span class="badge">${filterCount}</span>` : ""}</button>
-          <button class="btn" data-action="timeline-season-picker">切换季度</button>
-        </div>
+      <section class="timeline-page">
         ${state.timeline.error ? `<div class="badge warn" style="margin-bottom:12px">${esc(state.timeline.error)}</div>` : ""}
-        <div class="week-tabs">${tabs}</div>
-        ${visible.length ? `<div class="timeline-grid" id="timeline-grid"></div>` : empty}
+        <div class="week-bar"><div class="week-tabs">${tabs}</div></div>
+        ${visible.length ? `<div class="timeline-grid poster-grid" id="timeline-grid"></div>` : empty}
       </section>`;
     if (visible.length) {
       const expected = day.weekday;
@@ -5160,7 +5300,10 @@
       if (!buttons.length) continue;
       sections.push(`<div class="season-year"><div class="season-year-title">${year} 年</div><div class="season-grid">${buttons.join("")}</div></div>`);
     }
-    modalBody.innerHTML = `<h2>选择放送季</h2><p class="muted small">可以回看往季新番，时间表会按星期分组显示。</p><div class="season-picker">${sections.join("")}</div>`;
+    modalBody.innerHTML = `<div class="sheet-handle"></div><h2 class="sheet-title">选择放送季</h2><p class="muted small">可以回看往季新番，时间表会按星期分组显示。</p><div class="season-picker">${sections.join("")}</div>`;
+    modalBody.classList.remove("player-mode", "player-immersive");
+    modal.classList.remove("player-mode", "player-immersive", "detail-fullscreen");
+    modal.classList.add("picker-mode");
     openDialog(modal);
   }
 
@@ -5909,8 +6052,14 @@
   let recommendAbort = null;
   let recommendCategoriesGeneration = 0;
 
+  function recommendSearchToggleButton() {
+    const active = !!state.recommend.searchOpen;
+    return `<button class="icon-btn history-jump recommend-search-toggle ${active ? "is-active" : ""}" type="button" data-action="toggle-recommend-search" title="搜索番剧" aria-label="搜索番剧" aria-expanded="${active ? "true" : "false"}">${SEARCH_ICON}</button>`;
+  }
+
   async function renderKazumiRecommend(force = false) {
-    setActions(`${historyJumpButton()}<button class="btn" data-action="refresh">刷新</button><button class="btn" data-action="kazumi-browse-refresh">更新缓存</button><button class="btn" data-action="export-browse-cache">导出缓存</button><button class="btn" data-action="import-browse-cache">导入缓存</button><button class="btn" data-action="kazumi-browse-clear">清除缓存</button>`);
+    setActions(`${recommendSearchToggleButton()}${historyJumpButton()}<button class="btn" data-action="refresh">刷新</button><button class="btn" data-action="kazumi-browse-refresh">更新缓存</button><button class="btn" data-action="export-browse-cache">导出缓存</button><button class="btn" data-action="import-browse-cache">导入缓存</button><button class="btn" data-action="kazumi-browse-clear">清除缓存</button>`);
+    renderRecommendLead();
     const hasCache = state.recommend.subjects.length > 0;
     if (hasCache) renderRecommendPage();
     if (!state.recommend.categoriesLoaded) loadRecommendationCategories().catch(() => {});
@@ -5920,6 +6069,25 @@
       return;
     }
     loadRecommendations(state.recommend.query || "", false, true).catch(() => {});
+  }
+
+  function recommendHeading() {
+    return state.recommend.query ? "搜索结果" : (state.recommend.tag || "热门番组");
+  }
+
+  function renderRecommendLead() {
+    const lead = document.getElementById("topbar-lead");
+    if (!lead) return;
+    lead.innerHTML = `
+      <button class="title-drop" type="button" data-action="recommend-picker">
+        <span class="title-drop-text" id="recommend-title-text">${esc(recommendHeading())}</span><span class="title-drop-icon" aria-hidden="true">⌄</span>
+      </button>
+      <span class="badge muted" id="recommend-count">${state.recommend.subjects.length} 部</span>`;
+  }
+
+  function syncRecommendPickerButton() {
+    const title = document.getElementById("recommend-title-text");
+    if (title) title.textContent = recommendHeading();
   }
 
   // Load every cached recommendation category in one request. After the
@@ -5968,8 +6136,8 @@
       if (state.route === "recommend" && document.getElementById("recommend-grid")) {
         const grid = document.getElementById("recommend-grid");
         grid.style.opacity = "1";
-        renderGridChunked(grid, current, kazumiCard, () => state.route === "recommend");
-        const count = document.querySelector("#view .panel-head .badge");
+        renderGridChunked(grid, current, posterCard, () => state.route === "recommend");
+        const count = document.getElementById("recommend-count");
         if (count) count.textContent = `${current.length} 部`;
         const status = document.getElementById("recommend-status");
         if (status) status.textContent = "";
@@ -6009,13 +6177,14 @@
       if (fullRender || !gridEl) {
         renderRecommendPage();
       } else {
-        const title = document.querySelector("#view .panel-head h2");
-        const count = document.querySelector("#view .panel-head .badge");
+        const title = document.getElementById("recommend-title-text");
+        const count = document.getElementById("recommend-count");
         gridEl.style.opacity = "0.92";
         if (!state.recommend.subjects.length) gridEl.innerHTML = emptyState("★", keyword ? "没有找到匹配的番剧，试试其他关键词" : "没有找到推荐番剧");
-        else renderGridChunked(gridEl, state.recommend.subjects, kazumiCard, () => state.route === "recommend");
-        if (title) title.textContent = keyword ? "搜索结果" : "热门番组";
+        else renderGridChunked(gridEl, state.recommend.subjects, posterCard, () => state.route === "recommend");
+        if (title) title.textContent = recommendHeading();
         if (count) count.textContent = `${state.recommend.subjects.length} 部`;
+        syncRecommendPickerButton();
         if (statusEl && !silent) statusEl.innerHTML = `<span class="spin"></span> 正在更新内容…`;
         updateRecommendMore();
         setupRecommendInfiniteScroll();
@@ -6079,13 +6248,14 @@
       if (gridEl) {
         gridEl.style.opacity = "1";
         if (!state.recommend.subjects.length) gridEl.innerHTML = emptyState("★", keyword ? "没有找到匹配的番剧，试试其他关键词" : "没有找到推荐番剧");
-        else renderGridChunked(gridEl, state.recommend.subjects, kazumiCard, () => state.route === "recommend");
+        else renderGridChunked(gridEl, state.recommend.subjects, posterCard, () => state.route === "recommend");
       }
       if (statusEl) statusEl.textContent = "";
-      const count = document.querySelector("#view .panel-head .badge");
+      const count = document.getElementById("recommend-count");
       if (count) count.textContent = `${state.recommend.subjects.length} 部`;
-      const title = document.querySelector("#view .panel-head h2");
-      if (title) title.textContent = keyword ? "搜索结果" : "热门番组";
+      const title = document.getElementById("recommend-title-text");
+      if (title) title.textContent = recommendHeading();
+      syncRecommendPickerButton();
       updateRecommendMore();
       setupRecommendInfiniteScroll();
       return;
@@ -6119,11 +6289,11 @@
         if (grid) {
           let html = "";
           fresh.forEach((item, index) => {
-            html += kazumiCard(item, before + index);
+            html += posterCard(item, before + index);
           });
           grid.insertAdjacentHTML("beforeend", html);
         }
-        const count = document.querySelector("#view .panel-head .badge");
+        const count = document.getElementById("recommend-count");
         if (count) count.textContent = `${state.recommend.subjects.length} 部`;
       }
     } catch (err) {
@@ -6168,25 +6338,39 @@
     state.recommend.observer.observe(sentinel);
   }
 
-  function renderRecommendPage() {
+  function openRecommendPicker() {
     const tag = state.recommend.tag || "";
+    const options = recommendTags.map((item) => {
+      const active = item === tag;
+      return `<button class="season-opt ${active ? "is-selected" : ""}" data-action="recommend-tag" data-tag="${esc(item)}">
+        <span>${item ? esc(item) : "热门番组"}</span>${active ? '<span class="muted small">当前</span>' : ""}
+      </button>`;
+    }).join("");
+    modalBody.innerHTML = `<div class="sheet-handle"></div><h2 class="sheet-title">选择分类</h2><p class="muted small">切换推荐番剧的分类，结果会立即刷新。</p>
+      <div class="season-picker"><div class="season-year"><div class="season-year-title">番剧分类</div><div class="season-grid picker-grid">${options}</div></div></div>`;
+    modalBody.classList.remove("player-mode", "player-immersive");
+    modal.classList.remove("player-mode", "player-immersive", "detail-fullscreen");
+    modal.classList.add("picker-mode");
+    openDialog(modal);
+  }
+
+  function renderRecommendPage() {
     const keyword = state.recommend.query || "";
-    const chips = recommendTags.map((item) => `
-      <button class="chip ${item === tag ? "active" : ""}" data-action="recommend-tag" data-tag="${esc(item)}">${item ? esc(item) : "热门番组"}</button>`).join("");
     preloadCovers(state.recommend.subjects);
+    renderRecommendLead();
     view.innerHTML = `
-      <section class="panel">
-        <div class="panel-head"><h2>${keyword ? "搜索结果" : "热门番组"}</h2><span class="badge">${state.recommend.subjects.length} 部</span><div class="spacer"></div><span class="muted small">数据来自 Bangumi · 点击卡片查看详情</span></div>
-        <div class="toolbar" style="margin-bottom:14px"><div class="searchbox grow"><input id="recommend-search" type="search" placeholder="搜索 Bangumi 番剧…" value="${esc(keyword)}" /></div><button class="btn" id="recommend-search-btn">搜索</button></div>
-        <div class="chips" style="margin-bottom:18px">${chips}</div>
+      <section class="popular-page">
+        <div class="popular-search" id="recommend-search-row" ${state.recommend.searchOpen ? "" : "hidden"}>
+          <div class="searchbox grow"><input id="recommend-search" type="search" placeholder="搜索 Bangumi 番剧…" value="${esc(keyword)}" /></div>
+        </div>
         <div id="recommend-status" class="muted small" style="min-height:20px;margin-bottom:8px"></div>
-        <div class="grid card-grid" id="recommend-grid"></div>
+        <div class="poster-grid" id="recommend-grid"></div>
         <div class="load-more-slot" id="recommend-more"></div>
       </section>`;
     const grid = document.getElementById("recommend-grid");
     if (grid) {
       if (!state.recommend.subjects.length) grid.outerHTML = emptyState("★", state.recommend.query ? "没有找到匹配的番剧，试试其他关键词" : "没有找到推荐番剧");
-      else renderGridChunked(grid, state.recommend.subjects, kazumiCard, () => state.route === "recommend");
+      else renderGridChunked(grid, state.recommend.subjects, posterCard, () => state.route === "recommend");
     }
     updateRecommendMore();
     setupRecommendInfiniteScroll();
@@ -6366,8 +6550,9 @@
   }
 
   async function openSubjectDetail(options = {}) {
-    modalBody.classList.remove("player-mode");
-    modal.classList.remove("player-mode");
+    modalBody.classList.remove("player-mode", "player-immersive");
+    modal.classList.remove("player-mode", "player-immersive", "picker-mode");
+    modal.classList.add("detail-fullscreen");
     let local = options.local || null;
     const name = String(options.name || (local && local.bangumi_name) || (local && local.name) || "").trim();
     const subjectId = Number(options.subjectId || 0);
@@ -6570,6 +6755,11 @@
   }
 
   function renderDetail() {
+    // Late async detail responses must never overwrite an open player. The
+    // player can be launched from the source popup before every detail request
+    // has settled, so guard here instead of relying on call ordering.
+    if (!state.detail) return;
+    if (modal.classList.contains("player-mode") && modalBody.querySelector("#player-video")) return;
     const subject = state.detail.subject || {};
     const local = state.detail.local || {};
     const name = detailName();
@@ -6584,42 +6774,70 @@
       : local.name
         ? `<span class="badge">放送日历</span><span class="muted small">${esc(dayName(local.update_day || ""))} · EP ${Number(local.episode || 0)}</span>`
         : openListLine;
+    // Keep the original Bangumi collection switcher: every status stays one
+    // click away instead of hiding behind a popup.
     const collection = state.detail.subjectId ? `
-      <div class="collection-switch" style="margin-top:14px">
-        <span class="muted small" style="margin-right:6px">Bangumi 收藏</span>
+      <div class="collection-switch detail-collection-switch">
+        <span class="muted small">Bangumi 收藏</span>
         ${collectionTypes.map(([value, label]) => `<button class="seg-btn ${Number(state.detail.collectionType) === value ? "active" : ""}" data-action="set-collection" data-type="${value}">${label}</button>`).join("")}
-        <span class="muted small">状态会立即保存在本地，并在连接 Bangumi 后自动同步</span>
+        <span class="muted small detail-collection-note">状态会立即保存在本地，并在连接 Bangumi 后自动同步</span>
+      </div>` : "";
+    const stars = Array.from({ length: 5 }, (_, index) => {
+      const filled = score > 0 && index < Math.round(score / 2);
+      return `<span class="${filled ? "" : "is-empty"}">★</span>`;
+    }).join("");
+    const navIndex = Number(state.detail.navIndex);
+    const navItems = state.detail.navItems || [];
+    const pager = navItems.length >= 2 && navIndex >= 0 ? `
+      <div class="detail-pager">
+        <button class="icon-btn overlay" type="button" data-action="detail-nav" data-delta="-1" ${navIndex <= 0 ? "disabled" : ""} aria-label="上一部">‹</button>
+        <span>${navIndex + 1} / ${navItems.length}</span>
+        <button class="icon-btn overlay" type="button" data-action="detail-nav" data-delta="1" ${navIndex >= navItems.length - 1 ? "disabled" : ""} aria-label="下一部">›</button>
       </div>` : "";
     const tabs = state.detail.subjectId ? `
       <div class="detail-tabs">
-        ${[["overview", "概述"], ["comments", "吐槽"], ["characters", "角色"], ["relations", "关联"], ["staff", "制作人员"]].map(([key, label]) => `<button class="tab ${state.detail.tab === key ? "active" : ""}" data-action="detail-tab" data-tab="${key}">${label}</button>`).join("")}
+        ${[["overview", "概览"], ["comments", "吐槽"], ["characters", "角色"], ["relations", "关联"], ["staff", "制作人员"]].map(([key, label]) => `<button class="tab ${state.detail.tab === key ? "active" : ""}" data-action="detail-tab" data-tab="${key}">${label}</button>`).join("")}
       </div>` : "";
     modalBody.innerHTML = `
-      ${detailNavigation()}
-      <div class="detail-hero">
-        ${cover ? `<img class="cover" referrerpolicy="no-referrer" src="${esc(cover)}" data-action="open-image" data-src="${esc(cover)}" data-title="${esc(name)}" alt="" onerror="this.remove()" />` : `<div class="cover-fallback">${esc(name.slice(0, 1))}</div>`}
-        <div style="flex:1;min-width:0">
-          <div class="chips" style="margin-bottom:8px">${localLine}</div>
-          <h2>${esc(name)}</h2>
-          ${subject.name && subject.name !== name ? `<p class="muted" style="margin:0 0 8px">${esc(subject.name)}</p>` : ""}
-          <div class="meta">
-            ${state.detail.subjectId ? `<div>评分：<strong>${score > 0 ? score.toFixed(1) : "暂无"}</strong>${subject.rank ? ` · 排名 #${subject.rank}` : ""}${subject.total ? ` · ${subject.total} 人评分` : ""}</div>` : ""}
-            ${subject.date ? `<div>放送日期：${esc(subject.date)}</div>` : ""}
-            ${subject.url ? `<div><a class="mono" href="${esc(subject.url)}" target="_blank" rel="noopener">${esc(subject.url)}</a></div>` : ""}
+      <div class="detail-page">
+        <header class="detail-hero">
+          ${cover ? coverImgTag(cover, "", "detail-hero-bg", 'aria-hidden="true"', true) : ""}
+          <div class="detail-hero-top">
+            <button class="icon-btn overlay" type="button" data-action="detail-back" aria-label="返回">←</button>
+            <div class="spacer"></div>
+            ${pager}
           </div>
-          <div class="chips" style="margin-top:12px">${metaTags}</div>
-          ${collection}
-          <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap">
-            <button class="btn primary" data-action="start-watching" data-name="${esc(name)}">开始观看</button>
-            <button class="btn" data-action="source-download" data-name="${esc(name)}" title="使用当前数据源搜索匹配种子并下载">数据源下载</button>
-            ${state.detail.subjectId && !local.bangumi_name ? `<button class="btn" data-action="add-kazumi-subject" data-id="${esc(state.detail.subjectId)}">添加订阅</button>` : ""}
-            ${subject.url ? `<a class="btn ghost" href="${esc(subject.url)}" target="_blank" rel="noopener">打开 bgm.tv</a>` : ""}
-            ${local.bangumi_name ? `<button class="btn danger" data-action="delete-show" data-name="${esc(local.bangumi_name)}">取消订阅</button>` : ""}
+          <div class="detail-hero-inner">
+            <div class="detail-hero-row">
+              <div class="detail-cover-wrap">
+                <div class="detail-cover detail-cover-fallback">${esc(name.slice(0, 1))}</div>
+                ${cover ? coverImgTag(cover, name, "detail-cover", `data-action="open-image" data-src="${esc(cover)}" data-title="${esc(name)}"`, true) : ""}
+              </div>
+              <div class="detail-hero-meta">
+                <h1 class="detail-hero-title">${esc(name)}</h1>
+                <div class="detail-hero-info">
+                  ${subject.date ? `<div class="detail-info-group"><div class="detail-info-label">放送开始:</div><div class="detail-info-value">${esc(subject.date)}</div></div>` : ""}
+                  ${state.detail.subjectId ? `<div class="detail-info-group"><div class="detail-info-label">评分:</div><div class="detail-info-value detail-rating"><span class="score">${score > 0 ? score.toFixed(1) : "暂无"}</span><span class="detail-stars">${stars}</span>${subject.total ? `<span class="detail-votes">${Number(subject.total).toLocaleString("zh-CN")} 人评分</span>` : ""}</div></div>` : ""}
+                  ${subject.rank ? `<div class="detail-info-group"><div class="detail-info-label">Bangumi Ranked:</div><div class="detail-info-value">#${subject.rank}</div></div>` : ""}
+                  ${subject.name && subject.name !== name ? `<div class="detail-original-name">${esc(subject.name)}</div>` : ""}
+                </div>
+                ${collection}
+                <div class="detail-hero-actions">
+                  <button class="btn" type="button" data-action="source-download" data-name="${esc(name)}" title="使用当前数据源搜索匹配种子并下载">数据源下载</button>
+                  ${state.detail.subjectId && !local.bangumi_name ? `<button class="btn small" type="button" data-action="add-kazumi-subject" data-id="${esc(state.detail.subjectId)}">添加订阅</button>` : ""}
+                  ${subject.url ? `<a class="btn small ghost" href="${esc(subject.url)}" target="_blank" rel="noopener">打开 bgm.tv</a>` : ""}
+                  ${local.bangumi_name ? `<button class="btn small danger" type="button" data-action="delete-show" data-name="${esc(local.bangumi_name)}">取消订阅</button>` : ""}
+                </div>
+                <div class="chips detail-hero-chips">${localLine}</div>
+              </div>
+            </div>
           </div>
-        </div>
+        </header>
+        ${metaTags ? `<div class="detail-subbar"><div class="chips">${metaTags}</div></div>` : ""}
+        ${tabs}
+        <div class="detail-body" id="detail-body">${renderDetailBody()}</div>
+        <button class="detail-fab" type="button" data-action="start-watching" data-name="${esc(name)}"><span class="detail-fab-icon">▶</span>开始观看</button>
       </div>
-      ${tabs}
-      <div class="detail-body" id="detail-body">${renderDetailBody()}</div>
     `;
   }
 
@@ -6719,13 +6937,18 @@
         <div class="empty" style="padding:18px 10px"><span class="spin"></span><div class="muted small" style="margin-top:10px">正在加载番剧详情，请稍候…</div></div>
       </div>` : "";
     const emptyBlock = !state.detail.loading && !hasContent ? emptyState("◌", state.detail.loadError ? "详情暂时不可用，可稍后重试" : "暂无更多信息") : "";
+    const aliases = (subject.aliases || []).filter(Boolean);
     return `
+      ${subject.summary ? `
+        <h3 class="h-section">简介</h3>
+        <div class="summary-card collapsed" id="detail-summary">${esc(subject.summary)}</div>
+        <button class="btn small summary-toggle" type="button" data-action="detail-summary-toggle">展开</button>` : ""}
+      ${tags ? `<h3 class="h-section">标签</h3><div class="chips">${tags}</div>` : ""}
+      ${aliases.length ? `<h3 class="h-section">别名</h3><div class="chips">${aliases.map((alias) => `<span class="chip">${esc(alias)}</span>`).join("")}</div>` : ""}
+      ${info ? `<h3 class="h-section">详细信息</h3>${info}` : ""}
       ${localBlock}
       ${linkBlock}
       ${loadingBlock}
-      ${subject.summary ? `<div class="divider"></div><div style="white-space:pre-wrap;line-height:1.75;color:var(--muted);font-size:13px">${esc(subject.summary)}</div>` : ""}
-      ${info ? `<div class="divider"></div><h3 style="margin:0 0 10px">详细信息</h3>${info}` : ""}
-      ${tags ? `<div class="divider"></div><h3 style="margin:0 0 10px">标签</h3><div class="chips">${tags}</div>` : ""}
       ${emptyBlock}
     `;
   }
@@ -7067,7 +7290,7 @@
     const badgeText = [localCount ? `本地 ${localCount} 集` : "", openListCount ? `OpenList ${openListCount} 集` : ""].filter(Boolean).join(" · ");
     modalBody.innerHTML = `
       <div class="panel-head">
-        <button class="btn small" data-action="local-watch-back">← 返回</button>
+        <button class="btn small" data-action="local-watch-back" aria-label="返回" title="返回">←</button>
         <h2>开始观看</h2><span class="badge good">${esc(badgeText)}</span>
         <div class="spacer"></div>
         <button class="btn small" data-action="watch-online" data-name="${esc(name)}">在线搜索更多来源</button>
@@ -7079,6 +7302,8 @@
         return `<button class="episode-btn" data-action="play-episode" data-episode="${esc(label)}" data-title="${esc(name)} EP${esc(label)}" data-path="${esc(entry.path || "")}">${esc(label)}</button>`;
       }).join("")}</div>
     `;
+    modalBody.classList.remove("player-mode", "player-immersive");
+    modal.classList.remove("player-mode", "player-immersive", "picker-mode", "detail-fullscreen");
     openDialog(modal);
   }
 
@@ -7132,26 +7357,31 @@
 
   async function setPlayerCollection(type, target) {
     const context = state.playerContext || {};
-    const subjectId = Number(context.subjectId || (state.detail && state.detail.subjectId) || 0);
+    const detail = state.detail || {};
+    const subjectId = Number(context.subjectId || detail.subjectId || 0);
     if (!subjectId) {
       toast("缺少 Bangumi 条目 ID，无法设置收藏状态", "warn");
       return;
     }
     const label = playerCollectionLabel(type);
     const oldType = playerCollectionType();
-    const local = state.detail.local || {};
-    const localName = context.name || local.bangumi_name || state.detail.name || detailName();
-    const subject = state.detail.subject || {};
+    const local = detail.local || {};
+    const localName = context.name || local.bangumi_name || detail.name || context.displayName || "";
+    const subject = detail.subject || {};
     // Update the heart immediately. The server persists the local subscription
     // and collection status before trying Bangumi, so this never blocks.
-    state.detail.collectionType = type;
-    state.detail.collectionLoaded = true;
-    state.detail.local = {
-      ...(local || {}),
-      bangumi_name: local.bangumi_name || localName,
-      name: local.name || localName,
-      collection_type: type,
-    };
+    // A player opened from history has no detail model, so only patch it when
+    // one exists.
+    if (state.detail) {
+      state.detail.collectionType = type;
+      state.detail.collectionLoaded = true;
+      state.detail.local = {
+        ...(local || {}),
+        bangumi_name: local.bangumi_name || localName,
+        name: local.name || localName,
+        collection_type: type,
+      };
+    }
     updatePlayerHeart(target, type);
     try {
       const payload = await api("/api/admin/bangumi/collection", {
@@ -7169,15 +7399,17 @@
       });
       clearedCollections.delete(subjectId);
       const finalName = payload.local_name || localName;
-      state.detail.local = {
-        ...(state.detail.local || {}),
-        bangumi_name: finalName,
-        name: state.detail.local.name || finalName,
-        collection_type: type,
-        subject_id: subjectId,
-      };
-      state.detail.subjectId = state.detail.subjectId || subjectId;
-      state.detail.subscribed = true;
+      if (state.detail) {
+        state.detail.local = {
+          ...(state.detail.local || {}),
+          bangumi_name: finalName,
+          name: (state.detail.local && state.detail.local.name) || finalName,
+          collection_type: type,
+          subject_id: subjectId,
+        };
+        state.detail.subjectId = state.detail.subjectId || subjectId;
+        state.detail.subscribed = true;
+      }
       for (const item of state.subscriptions) {
         if (Number(item.subject_id) === subjectId || item.bangumi_name === finalName) {
           item.collection_type = type;
@@ -7188,8 +7420,10 @@
         ? `已保存「${label}」，但加入追番失败：${payload.add_error}`
         : `已标记为「${label}」并加入追番`, payload.add_error ? "warn" : "good", 4200);
     } catch (err) {
-      state.detail.collectionType = oldType;
-      if (state.detail.local) state.detail.local.collection_type = oldType;
+      if (state.detail) {
+        state.detail.collectionType = oldType;
+        if (state.detail.local) state.detail.local.collection_type = oldType;
+      }
       updatePlayerHeart(target, oldType);
       toast(err.message || String(err), "bad", 5200);
     }
@@ -7205,10 +7439,47 @@
     }
     toast("本地缺少未下载剧集，正在自动搜索可用下载源…", "info", 3200);
     stopVideoPlayback();
-    modalBody.classList.remove("player-mode");
-    modal.classList.remove("player-mode");
+    modalBody.classList.remove("player-mode", "player-immersive");
+    modal.classList.remove("player-mode", "player-immersive", "picker-mode");
     state.playerContext = null;
     await startWatchingOnline(name);
+  }
+
+  // The playback-source picker lives in its own centered dialog so the
+  // detail page can stay visible underneath and the list opens like a popup.
+  function ensureWatchDialog() {
+    if (watchDialog) return watchDialog;
+    watchDialog = document.createElement("dialog");
+    watchDialog.className = "dialog watch-dialog";
+    watchDialog.innerHTML = `
+      <div class="watch-card" role="dialog" aria-modal="true">
+        <div class="sheet-handle"></div>
+        <div class="sheet-header">
+          <div class="sheet-heading">
+            <div class="sheet-title" id="watch-title">播放来源</div>
+            <div class="sheet-desc" id="watch-desc"></div>
+          </div>
+          <button class="icon-btn" type="button" data-action="watch-close" aria-label="关闭">×</button>
+        </div>
+        <div id="watch-body" class="sheet-body"></div>
+      </div>`;
+    document.body.append(watchDialog);
+    watchBody = watchDialog.querySelector("#watch-body");
+    watchDialog.addEventListener("close", () => {
+      const playingOnline = modal.open && state.playerContext && state.playerContext.kind === "online";
+      if (!playingOnline) stopWatchDownloadPolling();
+    });
+    return watchDialog;
+  }
+
+  function openWatchDialog() {
+    ensureWatchDialog();
+    openDialog(watchDialog);
+    return watchDialog;
+  }
+
+  function closeWatchDialog() {
+    if (watchDialog && watchDialog.open) closeDialog(watchDialog);
   }
 
   async function startWatchingOnline(name) {
@@ -7230,7 +7501,7 @@
       downloadTasks: [],
       taskIds: {},
     };
-    openDialog(modal);
+    openWatchDialog();
     renderWatch();
     let rules = [];
     try {
@@ -7304,18 +7575,29 @@
   }
 
   function renderWatch() {
+    ensureWatchDialog();
     const watch = state.watch;
     const title = watch.selected ? `${watch.name} · ${watch.selected.rule}` : watch.name;
     let body = "";
     if (watch.selected) {
-      body = watchRoadsTemplate(watch.roads);
+      body = `
+        <div class="watch-selected-bar">
+          <div class="watch-selected-name">
+            <div class="src-name">${esc(watch.selected.rule)}</div>
+            <div class="src-sub">${esc(watch.selected.name || watch.name)}</div>
+          </div>
+          <button class="btn small" type="button" data-action="watch-back">返回来源</button>
+        </div>` + watchRoadsTemplate(watch.roads);
     } else if (watch.error && !(watch.sources || []).length) {
       body = emptyState("!", watch.error);
     } else {
       const sources = watch.sources || [];
+      const detail = state.detail || {};
+      const detailSubject = detail.subject || {};
+      const detailLocal = detail.local || {};
       const rawAliases = [
-        ...((state.detail.subject && state.detail.subject.aliases) || []),
-        ...((state.detail.local && state.detail.local.aliases) || []),
+        ...(detailSubject.aliases || []),
+        ...(detailLocal.aliases || []),
       ];
       const seenAliases = new Set([String(watch.name || "").toLowerCase()]);
       const aliases = rawAliases
@@ -7328,7 +7610,7 @@
         })
         .slice(0, 8);
       const aliasChips = aliases.length ? `<div class="chips" style="margin-bottom:12px"><span class="muted small" style="align-self:center">使用别名搜索：</span>${aliases.map((value) => `<button class="chip" data-action="watch-alias" data-name="${esc(value)}">${esc(value)}</button>`).join("")}</div>` : "";
-      const local = state.detail.local || {};
+      const local = detailLocal;
       const customAliases = local.custom_aliases || [];
       const aliasManage = local.bangumi_name ? `<div class="toolbar" style="margin-bottom:12px">
         <div class="searchbox grow"><input id="alias-input" type="text" placeholder="添加自定义别名…" /></div>
@@ -7345,31 +7627,35 @@
       } else if (!sources.length) {
         body = aliasManage + aliasChips + emptyState("⌕", "已安装规则都没有找到可用来源，可尝试上面的别名，或先在「设置 → Kazumi 文件」安装更多规则");
       } else {
-        body = aliasManage + aliasChips + progressBar + `<div class="list">${sources.map((item, index) => `
-          <div class="row">
-            <div class="grow">
-              <div class="title">${esc(item.rule)} <span class="badge ${item.has_match ? "good" : "muted"}">${item.has_match ? "匹配" : "结果"}</span></div>
-              <div class="sub">${item.error ? esc(item.error) : esc(item.name || "无结果")}</div>
+        body = aliasManage + aliasChips + progressBar + `<div class="src-list">${sources.map((item, index) => {
+          const available = !item.error && !!item.source;
+          return `<div class="src-row ${available ? "is-available" : "is-disabled"}" ${available ? `data-action="watch-source" data-index="${index}"` : ""}>
+            <span class="src-play" aria-hidden="true">${available ? "▶" : "·"}</span>
+            <div class="src-row-body">
+              <div class="src-name">${esc(item.rule)}</div>
+              <div class="src-sub">${esc(item.error || item.name || "无结果")}</div>
             </div>
-            <div class="actions">
-              ${item.error || !item.source ? `<span class="badge ${watch.loading ? "muted" : "bad"}">${watch.loading && !item.error && !item.source ? "等待中" : "不可用"}</span>` : `<button class="btn small primary" data-action="watch-source" data-index="${index}">选集</button>`}
-            </div>
-          </div>`).join("")}</div>`;
+            <span class="src-status ${item.has_match ? "is-great" : ""} ${item.error ? "is-error" : ""}">${item.has_match ? "匹配" : watch.loading && !item.error && !item.source ? "检索中" : available ? "可用" : "不可用"}</span>
+          </div>`;
+        }).join("")}</div>`;
       }
     }
-    const scrollTop = modalBody.scrollTop;
+    const scrollTop = watchBody.scrollTop;
     const preserveScroll = !watch.selected && (watch.loading || (watch.sources || []).length > 0);
-    modalBody.innerHTML = `
-      <div class="panel-head">
-        <h2>开始观看</h2>
-        <span class="badge muted">${esc(title)}</span>
-        ${watch.loading ? `<span class="badge">${(watch.progress || {}).done || 0}/${(watch.progress || {}).total || 0}</span>` : ""}
-        <div class="spacer"></div>
-        ${watch.selected ? `<button class="btn small" data-action="watch-back">返回来源</button>` : ""}
-      </div>
-      <div class="fade-in">${body}</div>
-    `;
-    if (preserveScroll) modalBody.scrollTop = scrollTop;
+    const progress = watch.progress || { total: 0, done: 0 };
+    const sourceCount = (watch.sources || []).filter((item) => item.source && !item.error).length;
+    const titleNode = watchDialog && watchDialog.querySelector("#watch-title");
+    const descNode = watchDialog && watchDialog.querySelector("#watch-desc");
+    if (titleNode) titleNode.textContent = watch.selected ? "选集" : "播放来源";
+    if (descNode) {
+      descNode.textContent = watch.selected
+        ? `${watch.selected.rule} · ${(watch.roads || []).length} 条线路`
+        : watch.loading
+          ? `检索中 ${progress.done || 0}/${progress.total || 0} · ${sourceCount} 个可用来源`
+          : `${sourceCount} 个可用来源 · 《${title}》`;
+    }
+    watchBody.innerHTML = `<div class="fade-in">${body}</div>`;
+    if (preserveScroll) watchBody.scrollTop = scrollTop;
     if (watch.selected) startWatchDownloadPolling();
   }
 
@@ -7550,8 +7836,8 @@
   }
 
   function updateWatchDownloadRows() {
-    if (!state.watch.selected) return;
-    $$(".episode-item[data-road]", modalBody).forEach((row) => {
+    if (!state.watch.selected || !watchBody) return;
+    $$(".episode-item[data-road]", watchBody).forEach((row) => {
       const roadIndex = Number(row.dataset.road);
       const index = Number(row.dataset.index);
       const road = (state.watch.roads || [])[roadIndex];
@@ -7574,8 +7860,10 @@
   }
 
   async function refreshWatchDownloads() {
-    if (!modal.open || !state.watch || !state.watch.name) {
-      if (!modal.open) stopWatchDownloadPolling();
+    const watching = !!(watchDialog && watchDialog.open && state.watch && state.watch.name);
+    const playingOnline = !!(modal.open && state.playerContext && state.playerContext.kind === "online");
+    if (!watching && !playingOnline) {
+      stopWatchDownloadPolling();
       return;
     }
     if (!state.token) return;
@@ -7604,7 +7892,8 @@
   function markWatchEpisodeQueued(roadIndex, episodeIndex) {
     const road = (state.watch.roads || [])[roadIndex];
     if (!road) return;
-    const row = modalBody.querySelector(`.episode-item[data-road="${roadIndex}"][data-index="${episodeIndex}"], .player-ep-cell[data-road="${roadIndex}"][data-index="${episodeIndex}"]`);
+    const selector = `.episode-item[data-road="${roadIndex}"][data-index="${episodeIndex}"], .player-ep-cell[data-road="${roadIndex}"][data-index="${episodeIndex}"]`;
+    const row = (watchBody && watchBody.querySelector(selector)) || modalBody.querySelector(selector);
     if (row) applyWatchEpisodeRow(row, watchRowInfo(watchEpisodeNumber(road, episodeIndex)));
   }
 
@@ -7667,25 +7956,36 @@
     }
     if (payload && payload.media && payload.url) {
       try {
+        closeWatchDialog();
         openPlayer(payload.url, title, true, onlinePlayerContext(roadIndex, episodeIndex, watchEpisodeNumber(road, episodeIndex)));
         return;
       } catch (_) {}
     }
     if (payload && payload.url) {
       // Do not force a new tab. Show the episode and let the viewer decide.
-      stopVideoPlayback();
-      modalBody.classList.remove("player-mode");
-      modal.classList.remove("player-mode");
-      state.playerContext = null;
-      modalBody.scrollTop = 0;
-      modalBody.innerHTML = `
+      // Keep it inside the centered source popup so the detail page stays put.
+      const wasPlaying = !!(state.playerContext && state.playerContext.kind === "online");
+      if (wasPlaying) {
+        stopVideoPlayback();
+        modalBody.classList.remove("player-mode", "player-immersive");
+        modal.classList.remove("player-mode", "player-immersive", "picker-mode");
+        state.playerContext = null;
+        if (state.detail) {
+          modal.classList.add("detail-fullscreen");
+          renderDetail();
+        } else {
+          closeDialog(modal);
+        }
+      }
+      ensureWatchDialog();
+      watchBody.innerHTML = `
         <div class="panel-head"><h2>${esc(title)}</h2><span class="badge good">${esc(episodeLabel)}</span></div>
         <p class="muted small">该来源需要通过播放页观看。点击下面的按钮才会在新窗口打开，不会自动跳转。</p>
         <div class="dialog-actions">
           <a class="btn primary" href="${esc(payload.url)}" target="_blank" rel="noopener">打开${payload.media ? "视频" : "播放页"}</a>
           <button class="btn" data-action="watch-back">返回</button>
         </div>`;
-      openDialog(modal);
+      openWatchDialog();
       return;
     }
     showNotice("无播放地址", "未解析到可用的视频地址，可返回列表尝试其他来源。", "warn");
@@ -7762,14 +8062,15 @@
       if (options.notify) toast(`EP${formatEpisodeNumber(episode)} 已在下载队列中`, "warn");
       return { episode, skipped: true };
     }
-    const local = state.detail.local || {};
+    const detail = state.detail || {};
+    const local = detail.local || {};
     const downloadName = local.bangumi_name || state.watch.name;
     let task = null;
     try {
       const payload = await api("/api/admin/kazumi/download", {
         method: "POST",
         admin: true,
-        body: { rule: item.rule, name: downloadName, bangumi_id: state.detail.subjectId || undefined, title, episode, source },
+        body: { rule: item.rule, name: downloadName, bangumi_id: state.watch.subjectId || detail.subjectId || undefined, title, episode, source },
       });
       task = payload && payload.task ? payload.task : null;
     } catch (err) {
@@ -8228,7 +8529,7 @@
     let indexes = road.urls.map((_, index) => index);
     if (!all) {
       indexes = indexes.filter((index) => {
-        const box = modalBody.querySelector(`.watch-episode-check[data-road="${roadIndex}"][data-index="${index}"]`);
+        const box = watchBody && watchBody.querySelector(`.watch-episode-check[data-road="${roadIndex}"][data-index="${index}"]`);
         return box && box.checked;
       });
     }
@@ -9767,12 +10068,7 @@
     return `
       <div class="settings-layout">
         <aside class="settings-nav" aria-label="设置分类">
-          <div class="settings-nav-head">
-            <h2>设置</h2>
-            <p>选择要管理的项目</p>
-          </div>
           ${settingsSectionNavHTML(active)}
-          <div class="settings-nav-foot">uani ${esc(state.version)}</div>
         </aside>
 
         <div class="settings-detail">
@@ -10286,7 +10582,7 @@
   imageDialog.addEventListener("click", (event) => {
     if (event.target === imageDialog) closeDialog(imageDialog);
   });
-  modal.addEventListener("close", () => { stopVideoPlayback(); stopWatchDownloadPolling(); modalBody.classList.remove("player-mode"); modal.classList.remove("player-mode"); });
+  modal.addEventListener("close", () => { stopVideoPlayback(); stopWatchDownloadPolling(); unlockDetailScroll(true); modalBody.classList.remove("player-mode", "player-immersive"); modal.classList.remove("player-mode", "player-immersive", "detail-fullscreen", "picker-mode"); });
   document.getElementById("token-chip").addEventListener("click", openTokenDialog);
   const tokenChipTop = document.getElementById("token-chip-top");
   if (tokenChipTop) tokenChipTop.addEventListener("click", openTokenDialog);

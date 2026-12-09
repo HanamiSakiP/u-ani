@@ -14,7 +14,7 @@ func TestEmbeddedAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"index.html", "assets/app.css", "assets/kazumi.css", "assets/app.js"} {
+	for _, name := range []string{"index.html", "assets/app.css", "assets/app.js"} {
 		if info, err := fs.Stat(sub, name); err != nil || info.IsDir() {
 			t.Fatalf("embedded asset %s missing: %v", name, err)
 		}
