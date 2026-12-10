@@ -95,11 +95,13 @@
       matches: {},
       matchPromises: {},
     },
-    detail: { subjectId: 0, subject: null, local: null, name: "", tab: "overview", sections: {}, history: { items: [], loading: false, error: "" }, collectionType: 0, collectionLoaded: false, navItems: [], navIndex: -1 },
+    detail: { subjectId: 0, subject: null, local: null, name: "", tab: "overview", sections: {}, history: { items: [], loading: false, loaded: false, error: "" }, collectionType: 0, collectionLoaded: false, navItems: [], navIndex: -1 },
     watch: { name: "", loading: false, sources: [], selected: null, roads: [], error: "", downloadTasks: [], taskIds: {} },
     history: { items: [], loading: false, filter: "all", query: "", loaded: false, error: "", manage: false },
     player: null,
     playerContext: null,
+    playerPending: false,
+    detailDownload: { selected: new Set() },
     danmakuLayer: null,
     danmakuLoadedFor: "",
     danmakuSource: { step: 0, keyword: "", animes: [], anime: null, episodes: [] },
@@ -117,8 +119,13 @@
   let floatingMenu = null;
   let danmakuSourceDialog = null;
   let downloadPickerDialog = null;
+  let detailDownloadDialog = null;
   let watchDialog = null;
   let watchBody = null;
+  let detailEpisodesDialog = null;
+  const episodeThumbCache = new Map();
+  const episodeThumbPending = new Map();
+  let episodeThumbQueue = Promise.resolve();
   let sourceDownloadDialog = null;
   let followUpdateDialog = null;
   let watchDownloadTimer = null;
@@ -336,12 +343,13 @@
   document.addEventListener("click", (event) => {
     if (!floatingMenu) return;
     if (floatingMenu.contains(event.target)) return;
-    if (event.target.closest("[data-action='subscription-sort'],[data-action='subscription-status']")) return;
+    if (event.target.closest("[data-action='subscription-sort'],[data-action='subscription-status'],[data-action='detail-collection-menu'],[data-action='detail-rating']")) return;
     closeFloatingMenu();
   }, true);
   window.addEventListener("resize", () => {
     closeFloatingMenu();
     if (state.route === "timeline") syncTimelineStickyTop();
+    if (state.detail && document.getElementById("detail-inline-episodes")) scheduleInlineEpisodeSync();
   });
   window.addEventListener("scroll", closeFloatingMenu, true);
 
@@ -708,7 +716,7 @@
         stepImage(1);
         break;
       case "watch-online":
-        await startWatchingOnline(target.dataset.name);
+        await startWatchingOnline(target.dataset.name || (state.watch && state.watch.name) || (state.detail ? detailName() : ""));
         break;
       case "watch-close":
         closeWatchDialog();
@@ -764,15 +772,65 @@
         const card = document.getElementById("detail-summary");
         if (!card) break;
         const collapsed = card.classList.toggle("collapsed");
-        target.textContent = collapsed ? "展开" : "收起";
+        target.textContent = collapsed ? "显示更多" : "收起";
         break;
       }
+      case "detail-tags-toggle": {
+        const box = document.getElementById("detail-tags");
+        if (!box) break;
+        const expanded = box.classList.toggle("is-expanded");
+        target.textContent = expanded ? "显示更少" : "显示更多";
+        break;
+      }
+      case "detail-home":
+        closeDialog(modal);
+        navigate("#/subscriptions");
+        break;
+      case "detail-rating":
+        openDetailRatingMenu(target);
+        break;
+      case "detail-episodes":
+        await openDetailEpisodesDialog();
+        break;
+      case "detail-episodes-close":
+        if (detailEpisodesDialog) closeDialog(detailEpisodesDialog);
+        break;
+      case "detail-episodes-prev":
+        changeInlineEpisodePage(-1);
+        break;
+      case "detail-episodes-next":
+        changeInlineEpisodePage(1);
+        break;
+      case "detail-download-picker":
+        openDetailDownloadDialog();
+        break;
+      case "detail-download-close":
+        closeDetailDownloadDialog();
+        break;
+      case "detail-download-confirm":
+        await confirmDetailDownloadDialog();
+        break;
+      case "detail-episode-play":
+        if (detailEpisodesDialog) closeDialog(detailEpisodesDialog);
+        openDetailEpisode(target);
+        break;
+      case "detail-episode-online":
+        if (detailEpisodesDialog) closeDialog(detailEpisodesDialog);
+        toast("该集暂无本地资源，正在搜索在线来源…", "info", 3200);
+        await startWatchingOnline(detailName());
+        break;
       case "detail-nav":
         await navigateDetail(Number(target.dataset.delta || 0));
         break;
       case "detail-retry":
         state.detail.sections[target.dataset.tab] = null;
         await switchDetailTab(target.dataset.tab, true);
+        break;
+      case "detail-collection-menu":
+        openDetailCollectionMenu(target);
+        break;
+      case "detail-aliases":
+        openDetailAliasesMenu(target);
         break;
       case "set-collection":
         await setCollection(Number(target.dataset.type));
@@ -870,6 +928,9 @@
           openDownloadPicker(Number(target.dataset.road));
         }
         break;
+      case "player-retry-download":
+        await retryPlayerDownload(target.dataset.taskId);
+        break;
       case "player-add-subscription":
         openPlayerCollectionMenu();
         break;
@@ -919,6 +980,7 @@
         state.watch.selected = null;
         state.watch.roads = [];
         state.watch.showAllRoads = false;
+        state.watch.auto = false;
         renderWatch();
         break;
       case "local-watch-back":
@@ -931,8 +993,8 @@
         modal.classList.remove("player-mode", "player-immersive", "picker-mode");
         if (state.playerContext && state.playerContext.kind === "online") {
           state.playerContext = null;
-          // Bring the detail page back underneath the centered source popup,
-          // so closing the popup returns to the show instead of the main page.
+          // Returning from the player goes straight back to the detail page;
+          // do not reopen the source picker automatically.
           if (state.detail) {
             if (!modal.open) openDialog(modal);
             modal.classList.add("detail-fullscreen");
@@ -940,8 +1002,6 @@
           } else {
             closeDialog(modal);
           }
-          openWatchDialog();
-          renderWatch();
         } else if (state.playerContext && state.playerContext.kind === "files") {
           state.playerContext = null;
           closeDialog(modal);
@@ -2105,9 +2165,11 @@
   }
 
   function stopVideoPlayback() {
+    state.playerPending = false;
     disposeDanmakuLayer();
     disposePlayerKeys();
     if (downloadPickerDialog && downloadPickerDialog.open) closeDialog(downloadPickerDialog);
+    if (detailDownloadDialog && detailDownloadDialog.open) closeDialog(detailDownloadDialog);
     if (danmakuSourceDialog && danmakuSourceDialog.open) closeDialog(danmakuSourceDialog);
     const pseudo = modalBody.querySelector(".player-wrap.is-pseudo-fullscreen");
     if (pseudo) pseudo.classList.remove("is-pseudo-fullscreen");
@@ -2288,7 +2350,7 @@
         maxNumber = Math.max(maxNumber, number);
       }
     });
-    const subjectTotal = Math.floor(Number(context.total) || Number(state.detail && state.detail.subject && state.detail.subject.eps) || 0);
+    const subjectTotal = Math.floor(Number(context.total) || detailEpisodeTotal(state.detail && state.detail.subject) || 0);
     const minNumber = map.size ? Math.min(...map.keys()) : 1;
     const start = subjectTotal > 0 && minNumber > subjectTotal ? minNumber : 1;
     const total = subjectTotal > 0 ? subjectTotal : Math.max(maxNumber, episodes.length);
@@ -2301,22 +2363,34 @@
     return { model, total, downloaded: map.size };
   }
 
-  function localEpisodeListTemplate(context) {
+  function localEpisodeListTemplate(context, pending = false) {
     const episodes = Array.isArray(context.episodes) ? context.episodes : [];
-    if (!episodes.length) return emptyState("◌", "没有可播放的剧集");
+    if (!episodes.length) {
+      if (pending) return `<div class="player-empty"><span class="spin"></span> 正在搜索播放来源…</div>`;
+      return emptyState("◌", "没有可播放的剧集");
+    }
     const current = playerCurrentEpisodeIndex(context);
     const currentEntry = current >= 0 ? episodes[current] : null;
     const currentNumber = Math.floor(Number((currentEntry && (currentEntry.number || currentEntry.episode)) || 0) || 0);
     const { model, total } = localEpisodeModel(context);
     const counts = `<span class="ep-count">共 ${total} 集</span>`;
+    const airCtx = playerAirContext(context);
     if (state.episodeView === "grid") {
       return `${episodeToolbarTemplate('data-road="-2"', true, counts, "自动搜索下载源")}
         <div class="ep-grid">${model.map((item) => {
           const active = currentNumber > 0 && Number(item.number) === currentNumber;
           if (!item.downloaded) {
-            return `<button class="ep-tile player-ep-cell is-missing" type="button" disabled title="未下载">
+            const info = watchRowInfo(item.number);
+            const aired = playerEpisodeIsAired(airCtx, item.number);
+            const status = playerDownloadStatusLabel(info, aired);
+            const downloading = aired && info.running;
+            const retryable = aired && info.failed && info.task && info.task.id;
+            const classes = `ep-tile player-ep-cell${downloading ? " is-downloading" : retryable ? " is-failed" : " is-missing"}${info.queued ? " is-queued" : ""}${aired ? "" : " is-unaired"}`;
+            const action = retryable ? `data-action="player-retry-download" data-task-id="${esc(info.task.id)}"` : "disabled";
+            const title = !aired ? "该集尚未更新" : retryable ? "下载失败，点击重试" : downloading ? "正在下载" : info.queued ? "已加入下载队列" : "未下载";
+            return `<button class="${classes}" type="button" ${action} title="${esc(title)}">
               <span class="ep-tile-name">${esc(item.label)}</span>
-              <span class="ep-tile-sub">未下载</span>
+              <span class="ep-tile-sub">${esc(status)}</span>
             </button>`;
           }
           const danmakuCached = !!item.entry.danmaku_cached;
@@ -2329,8 +2403,19 @@
     return `${episodeToolbarTemplate('data-road="-2"', true, counts, "自动搜索下载源")}
       <div class="ep-list">${model.map((item) => {
         if (!item.downloaded) {
-          return `<div class="episode-item player-ep-row is-missing">
-            <span class="episode-label player-ep-play">第 ${esc(item.label)} 集 <span class="badge muted">未下载</span></span>
+          const info = watchRowInfo(item.number);
+          const aired = playerEpisodeIsAired(airCtx, item.number);
+          const status = playerDownloadStatusLabel(info, aired);
+          const downloading = aired && info.running;
+          const retryable = aired && info.failed && info.task && info.task.id;
+          const badgeClass = !aired ? "muted" : info.failed ? "bad" : downloading ? "warn" : "muted";
+          const rowClass = downloading ? "episode-item player-ep-row is-downloading" : retryable ? "episode-item player-ep-row is-failed" : "episode-item player-ep-row is-missing";
+          const retry = retryable ? `<button class="btn small primary watch-ep-download" type="button" data-action="player-retry-download" data-task-id="${esc(info.task.id)}" title="重新下载">重试</button>` : "";
+          const progress = downloading ? `<div class="watch-ep-progress is-active">${watchTaskProgressInner(info.task)}</div>` : "";
+          return `<div class="${rowClass}">
+            <span class="episode-label player-ep-play">第 ${esc(item.label)} 集 <span class="badge ${badgeClass}">${esc(status)}</span></span>
+            ${retry}
+            ${progress}
           </div>`;
         }
         const active = currentNumber > 0 && Number(item.number) === currentNumber;
@@ -2345,16 +2430,53 @@
       }).join("")}</div>`;
   }
 
-  function onlineEpisodeListTemplate(context) {
+  // Episode numbers shown by the detail page's 选集 grid. The player list uses
+  // the same numbers so both places agree on the episode count and labels.
+  function detailEpisodeNumbers(context) {
+    if (!state.detail) return [];
+    const detailSubjectId = Number(state.detail.subjectId) || 0;
+    const contextSubjectId = Number(context && context.subjectId) || 0;
+    if (detailSubjectId && contextSubjectId && detailSubjectId !== contextSubjectId) return [];
+    const detail = state.detail;
+    const ctx = detailEpisodeContext();
+    let numbers = (ctx.episodes || []).map((value) => Number(value)).filter((value) => Number.isFinite(value) && value > 0);
+    if (!numbers.length) {
+      const subject = detail.subject || {};
+      const local = detail.local || {};
+      const total = Math.floor(detailEpisodeTotal(subject) || Number(subject.total_episodes) || Number(local.total_episodes) || Number(local.eps) || 0);
+      if (total > 0) numbers = Array.from({ length: total }, (_, index) => index + 1);
+    }
+    return Array.from(new Set(numbers)).sort((a, b) => a - b);
+  }
+
+  function onlineEpisodeRows(context) {
     const roads = Array.isArray(context.roads) ? context.roads : [];
-    if (!roads.length) return emptyState("◌", "该来源没有可用剧集");
+    if (!roads.length) return { roadIndex: 0, road: {}, rows: [] };
     const roadIndex = Math.max(0, Math.min(Number(context.roadIndex) || 0, roads.length - 1));
     const road = roads[roadIndex] || {};
     const urls = Array.isArray(road.urls) ? road.urls : [];
-    const names = Array.isArray(road.names) ? road.names : [];
-    const current = Math.max(0, Math.min(Number(context.episodeIndex) || 0, urls.length - 1));
+    const detailNumbers = detailEpisodeNumbers(context);
+    let rows;
+    if (detailNumbers.length) {
+      rows = detailNumbers.map((number) => {
+        const index = watchEpisodeIndexForNumber(road, number);
+        return { number, index, url: index >= 0 ? urls[index] : "" };
+      });
+    } else {
+      rows = urls.map((url, index) => ({ number: watchEpisodeNumber(road, index), index, url }));
+    }
+    return { roadIndex, road, rows };
+  }
+
+  function onlineEpisodeListTemplate(context) {
+    const roads = Array.isArray(context.roads) ? context.roads : [];
+    if (!roads.length) return emptyState("◌", "该来源没有可用剧集");
+    const { roadIndex, road, rows } = onlineEpisodeRows(context);
     const sources = state.watch.sources || [];
     const sourceIndex = Number(context.sourceIndex);
+    const currentNumber = Math.floor(Number(context.episode) || 0)
+      || Math.floor(Number(watchEpisodeNumber(road, Number(context.episodeIndex) || 0)) || 0);
+    const detailNumbers = detailEpisodeNumbers(context);
 
     const sourceSelect = sources.length ? `
       <label class="route-select-wrap"><span>播放来源</span>
@@ -2370,46 +2492,119 @@
     const routeSelect = roads.length ? `
       <label class="route-select-wrap"><span>播放线路</span>
         <select class="route-select" id="player-road-select" aria-label="播放线路">
-          ${roads.map((item, index) => `<option value="${index}" ${index === roadIndex ? "selected" : ""}>${esc(item.name || `线路 ${index + 1}`)} · ${(item.urls || []).length} 集</option>`).join("")}
+          ${roads.map((item, index) => {
+            const total = detailNumbers.length;
+            const count = total
+              ? detailNumbers.filter((number) => watchEpisodeIndexForNumber(item, number) >= 0).length
+              : (item.urls || []).length;
+            const countLabel = total && count !== total ? `${count}/${total} 集` : `${count} 集`;
+            return `<option value="${index}" ${index === roadIndex ? "selected" : ""}>${esc(item.name || `线路 ${index + 1}`)} · ${countLabel}</option>`;
+          }).join("")}
         </select>
       </label>` : "";
 
-    let body;
-    if (state.episodeView === "grid") {
-      body = `<div class="ep-grid">${urls.map((url, index) => {
-        const info = watchRowInfo(watchEpisodeNumber(road, index));
-        const active = index === current;
-        const percent = info.running ? watchTaskPercent(info.task) : 0;
-        const sub = !info.running && info.downloaded ? "✓ 已下载"
-          : info.running ? (percent > 0 ? `${percent}%` : "下载中")
-            : info.queued ? "已加入"
-              : info.failed ? "失败"
-                : active ? "播放中" : "未下载";
-        return `<button class="ep-tile player-ep-cell ${active ? "is-current" : ""} ${info.downloaded ? "is-downloaded" : ""} ${info.queued || info.running ? "is-queued" : ""}" type="button" data-action="player-online-episode" data-road="${roadIndex}" data-index="${index}" title="${esc(url)}">
-          <span class="ep-tile-name">${esc(formatEpisodeNumber(episodeFromName(names[index] || "", index + 1)))}</span>
-          <span class="ep-tile-sub">${esc(sub)}</span>
-        </button>`;
-      }).join("")}</div>`;
-    } else {
-      body = `<div class="ep-list">${urls.map((url, index) => {
-        const info = watchRowInfo(watchEpisodeNumber(road, index));
-        const active = index === current;
-        return `
-          <div class="episode-item player-ep-row ${active ? "is-current" : ""} ${info.downloaded ? "is-downloaded" : ""} ${info.queued || info.running ? "is-queued" : ""} ${info.running ? "is-downloading" : ""}" data-road="${roadIndex}" data-index="${index}">
-            <button class="episode-label player-ep-play" type="button" data-action="player-online-episode" data-road="${roadIndex}" data-index="${index}" title="${esc(url)}">
-              ${esc(names[index] || `第 ${index + 1} 集`)}
-              ${active ? '<span class="badge good">播放中</span>' : ""}
-              ${watchBadgeHTML(info)}
-            </button>
-            <div class="watch-ep-progress ${info.running ? "is-active" : ""}">${info.running ? watchTaskProgressInner(info.task) : ""}</div>
-          </div>`;
-      }).join("")}</div>`;
-    }
+    const body = onlineEpisodeRowsHTML(context, rows, { roadIndex, currentNumber });
 
     return `${sourceSelect}
       ${routeSelect}
-      ${episodeToolbarTemplate(`data-road="${roadIndex}"`, true)}
+      ${episodeToolbarTemplate(`data-road="${roadIndex}"`, true, `<span class="ep-count">共 ${rows.length} 集</span>`)}
       ${body}`;
+  }
+
+  // Shared grid/list markup for the player's episode panel. Placeholder rows
+  // (index < 0) are used before a source's chapters have arrived, so the
+  // episode numbers and buttons are visible immediately.
+  function onlineEpisodeRowsHTML(context, rows, options = {}) {
+    const roadIndex = Number(options.roadIndex) || 0;
+    const currentNumber = Math.floor(Number(options.currentNumber) || 0);
+    const matching = !!options.matching;
+    const airCtx = playerAirContext(context);
+    if (state.episodeView === "grid") {
+      return `<div class="ep-grid">${rows.map(({ number, index, url }) => {
+        const info = watchRowInfo(number);
+        const active = Number(number) === currentNumber;
+        const aired = playerEpisodeIsAired(airCtx, number);
+        const playable = index >= 0;
+        const retryable = aired && info.failed && info.task && info.task.id;
+        const percent = info.running ? watchTaskPercent(info.task) : 0;
+        const sub = !aired ? "未更新"
+          : info.running ? (percent > 0 ? `${percent}%` : "下载中")
+            : info.failed ? "失败 · 重试"
+              : info.queued ? "已加入"
+                : info.downloaded ? "✓ 已下载"
+                  : !playable ? (matching ? "待匹配" : "未收录")
+                    : active ? (context.pending ? "当前" : "播放中") : "未下载";
+        const action = !aired ? "disabled"
+          : retryable ? `data-action="player-retry-download" data-task-id="${esc(info.task.id)}"`
+            : playable ? `data-action="player-online-episode" data-road="${roadIndex}" data-index="${index}"`
+              : "disabled";
+        const title = !aired ? "该集尚未更新"
+          : retryable ? "下载失败，点击重试"
+            : url || (matching ? "正在匹配播放线路…" : "该集未在来源中收录");
+        const classes = `ep-tile player-ep-cell ${active ? "is-current" : ""} ${info.downloaded ? "is-downloaded" : ""} ${info.running ? "is-downloading" : info.failed ? "is-failed" : info.queued ? "is-queued" : ""} ${!aired || !playable ? "is-missing" : ""}`;
+        return `<button class="${classes}" type="button" ${action} title="${esc(title)}">
+          <span class="ep-tile-name">${esc(formatEpisodeNumber(number))}</span>
+          <span class="ep-tile-sub">${esc(sub)}</span>
+        </button>`;
+      }).join("")}</div>`;
+    }
+    return `<div class="ep-list">${rows.map(({ number, index, url }) => {
+      const info = watchRowInfo(number);
+      const active = Number(number) === currentNumber;
+      const aired = playerEpisodeIsAired(airCtx, number);
+      const playable = index >= 0;
+      const retryable = aired && info.failed && info.task && info.task.id;
+      if (!aired || !playable) {
+        const badge = !aired
+          ? '<span class="badge muted">未更新</span>'
+          : (watchBadgeHTML(info) || `<span class="badge muted">${esc(matching ? "待匹配" : "未收录")}</span>`);
+        const retry = retryable ? `<button class="btn small primary watch-ep-download" type="button" data-action="player-retry-download" data-task-id="${esc(info.task.id)}" title="重新下载">重试</button>` : "";
+        const progress = info.running ? `<div class="watch-ep-progress is-active">${watchTaskProgressInner(info.task)}</div>` : "";
+        const rowClass = info.running ? "is-downloading" : info.failed ? "is-failed" : "is-missing";
+        return `<div class="episode-item player-ep-row ${rowClass} ${active ? "is-current" : ""}">
+          <span class="episode-label player-ep-play">第 ${esc(formatEpisodeNumber(number))} 集 ${badge}</span>
+          ${retry}
+          ${progress}
+        </div>`;
+      }
+      const retry = retryable ? `<button class="btn small primary watch-ep-download" type="button" data-action="player-retry-download" data-task-id="${esc(info.task.id)}" title="重新下载">重试</button>` : "";
+      return `
+        <div class="episode-item player-ep-row ${active ? "is-current" : ""} ${info.downloaded ? "is-downloaded" : ""} ${info.running ? "is-downloading" : info.failed ? "is-failed" : info.queued ? "is-queued" : ""}" data-road="${roadIndex}" data-index="${index}">
+          <button class="episode-label player-ep-play" type="button" data-action="player-online-episode" data-road="${roadIndex}" data-index="${index}" title="${esc(url)}">
+            第 ${esc(formatEpisodeNumber(number))} 集
+            ${active ? `<span class="badge good">${context.pending ? "当前" : "播放中"}</span>` : ""}
+            ${watchBadgeHTML(info)}
+          </button>
+          ${retry}
+          <div class="watch-ep-progress ${info.running ? "is-active" : ""}">${info.running ? watchTaskProgressInner(info.task) : ""}</div>
+        </div>`;
+    }).join("")}</div>`;
+  }
+
+  // The pre-play page has the detail page's episode numbers before any
+  // network source responds. Render them as disabled placeholders so the
+  // episode count and the locate / view / download toolbar appear at once.
+  function pendingEpisodeListTemplate(context, sources) {
+    const numbers = detailEpisodeNumbers(context);
+    if (!numbers.length) {
+      return `<div class="player-empty"><span class="spin"></span> 正在加载集数…</div>`;
+    }
+    const usable = (Array.isArray(sources) ? sources : []).filter((item) => item && item.source && !item.error);
+    const sourceList = usable.length ? `
+      <div class="ep-toolbar"><span class="ep-count">播放来源 · ${usable.length} 个</span></div>
+      <div class="ep-list">${usable.map((item, index) => `
+        <div class="ep-row">
+          <span class="ep-row-body">
+            <span class="ep-row-name">${esc(item.rule || `来源 ${index + 1}`)}</span>
+            <span class="ep-row-sub">${esc(item.name || "已匹配")}</span>
+          </span>
+          <span class="ep-row-icon">·</span>
+        </div>`).join("")}</div>` : `<div class="player-empty muted small"><span class="spin"></span> 正在搜索播放来源…</div>`;
+    const rows = numbers.map((number) => ({ number, index: -1, url: "" }));
+    return `${sourceList}
+      ${episodeToolbarTemplate('data-road="0"', false, `<span class="ep-count">共 ${numbers.length} 集</span>`)}
+      ${onlineEpisodeRowsHTML(context, rows, { roadIndex: 0, currentNumber: Number(context.episode) || 1, matching: true })}
+      <p class="muted small" style="margin:10px 2px">正在匹配播放线路并解析视频地址…</p>`;
   }
 
   function onlineSourcesTemplate(context) {
@@ -2442,6 +2637,30 @@
       <div class="ep-toolbar"><span class="ep-count">播放来源 · ${sources.length} 个</span></div>
       <div class="ep-list">${sourceRows || emptyState("◌", "没有可用来源")}</div>
       ${roadRows}`;
+  }
+
+  // While a source search has already returned (from the detail page prefetch)
+  // but the automatic source/road selection is still running, show the known
+  // sources immediately instead of an empty "没有可播放的剧集" panel.
+  function pendingSourcesTemplate(sources) {
+    const usable = (Array.isArray(sources) ? sources : []).filter((item) => item && item.source && !item.error);
+    if (!usable.length) return "";
+    return `
+      <div class="ep-toolbar"><span class="ep-count">播放来源 · ${usable.length} 个</span></div>
+      <div class="ep-list">${usable.map((item, index) => {
+        const roads = detailWatchChapterCache.get(`${item.rule}|${item.source}`) || [];
+        const sub = [item.name || "已匹配", roads.length ? `${roads.length} 条线路` : ""].filter(Boolean).join(" · ");
+        return `
+        <div class="ep-row">
+          <span class="ep-row-body">
+            <span class="ep-row-name">${esc(item.rule || `来源 ${index + 1}`)}</span>
+            <span class="ep-row-sub">${esc(sub)}</span>
+          </span>
+          <span class="ep-row-icon">·</span>
+        </div>`;
+      }).join("")}</div>
+      ${episodeToolbarTemplate('data-road="0"', false, `<span class="ep-count">正在获取集数…</span>`)}
+      <p class="muted small" style="margin:10px 2px">正在选择播放线路并测试可播放性…</p>`;
   }
 
   function playerLocalInfoTemplate(context) {
@@ -2518,14 +2737,23 @@
     </div>`;
   }
 
-  function playerPanelTemplate(context) {
+  function playerPanelTemplate(context, options = {}) {
     if (!context) return "";
     const online = context.kind === "online";
+    const embed = !!context.embed;
     const tabs = [["episodes", "选集"]];
-    tabs.push(["comments", "评论"], ["danmaku", "弹幕"]);
-    if (!online) tabs.push(["info", "信息"]);
+    tabs.push(["comments", "评论"]);
+    if (!embed) tabs.push(["danmaku", "弹幕"]);
+    if (!online && !options.hideInfo) tabs.push(["info", "信息"]);
+    const pendingSources = Array.isArray(options.pendingSources) ? options.pendingSources : [];
+    const pendingPlaceholders = !online && !!options.pending && !((context.episodes || []).length);
+    const episodeBody = online
+      ? onlineEpisodeListTemplate(context)
+      : (pendingPlaceholders && detailEpisodeNumbers(context).length)
+        ? pendingEpisodeListTemplate(context, pendingSources)
+        : (pendingSources.length ? pendingSourcesTemplate(pendingSources) : localEpisodeListTemplate(context, !!options.pending));
     const bodies = {
-      episodes: online ? onlineEpisodeListTemplate(context) : localEpisodeListTemplate(context),
+      episodes: episodeBody,
       comments: playerCommentsTemplate(),
       danmaku: danmakuPanelTemplate(context),
       info: online ? "" : playerLocalInfoTemplate(context),
@@ -2558,6 +2786,7 @@
   function playerControlsTemplate(context) {
     if (!context) return "";
     const prefs = playerPrefs();
+    const embed = !!context.embed;
     const index = playerCurrentEpisodeIndex(context);
     const total = playerEpisodeCount(context);
     const prevDisabled = index <= 0;
@@ -2571,6 +2800,7 @@
       <div class="player-controls">
         <button class="btn small" type="button" data-action="player-prev" ${prevDisabled ? "disabled" : ""}>⏮ 上一集</button>
         <button class="btn small" type="button" data-action="player-next" ${nextDisabled ? "disabled" : ""}>下一集 ⏭</button>
+        ${embed ? "" : `
         <span class="player-controls-sep"></span>
         <select class="player-select" id="player-rate" aria-label="播放倍速">${[0.5, 0.75, 1, 1.25, 1.5, 2].map((rate) => `<option value="${rate}" ${rate === prefs.rate ? "selected" : ""}>倍速 ${rate}x</option>`).join("")}</select>
         <div class="player-fit-group" role="group" aria-label="画面比例">
@@ -2582,6 +2812,7 @@
         ${pip ? `<button class="btn small" type="button" data-action="player-pip">画中画</button>` : ""}
         ${context.kind === "local" || context.kind === "openlist" ? `<button class="circle-icon-btn" type="button" data-action="player-reload" title="重新加载视频" aria-label="重新加载视频">${reloadIcon}</button>` : ""}
         ${context.kind === "online" ? `<button class="btn small" type="button" data-action="player-reload">重新解析</button>` : ""}
+        `}
         <span class="player-controls-sep"></span>
         ${heart}
       </div>`;
@@ -2606,7 +2837,12 @@
       episodes,
       openListCount: episodes.filter((entry) => entry.kind === "openlist").length,
       subjectId: Number(state.detail.subjectId) || Number(local.subject_id) || 0,
-      total: Math.floor(Number(state.detail.subject && state.detail.subject.eps) || Number(local.total_episodes) || Number(local.eps) || 0),
+      total: Math.max(
+        detailEpisodeTotal(subject),
+        Number(subject.total_episodes) || 0,
+        Number(local.total_episodes) || 0,
+        Number(local.eps) || 0
+      ),
       current: "",
       currentPath: "",
       episode: 0,
@@ -2638,6 +2874,7 @@
       episodeIndex: Number(episodeIndex) || 0,
       episode: Number(episodeNumber) || (Number(episodeIndex) + 1) || 0,
       subjectId: currentWatchSubjectId(),
+      auto: !!(state.watch && state.watch.auto),
     };
   }
 
@@ -2869,10 +3106,21 @@
     const panel = document.getElementById("player-episodes");
     const context = state.playerContext;
     if (!panel || !context) return;
-    panel.innerHTML = context.kind === "online"
-      ? onlineEpisodeListTemplate(context)
-      : localEpisodeListTemplate(context);
+    const scroller = panel.closest(".player-panel-body");
+    const scrollTop = scroller ? scroller.scrollTop : 0;
+    const pendingSources = context.kind === "local" && state.playerPending
+      ? cachedWatchSourcesFor((state.watch && state.watch.name) || (state.detail ? detailName() : ""))
+      : [];
+    const pendingNumbers = context.kind !== "online" && state.playerPending ? detailEpisodeNumbers(context) : [];
+    panel.innerHTML = pendingNumbers.length
+      ? pendingEpisodeListTemplate(context, pendingSources)
+      : pendingSources.length
+        ? pendingSourcesTemplate(pendingSources)
+        : context.kind === "online"
+          ? onlineEpisodeListTemplate(context)
+          : localEpisodeListTemplate(context, !!state.playerPending);
     bindPlayerEpisodeControls();
+    if (scroller) scroller.scrollTop = scrollTop;
   }
 
   // Record playback position so the history page can resume online and local
@@ -2939,6 +3187,75 @@
     }, { once: true });
   }
 
+  // Render the player page immediately when "开始观看" is pressed, before any
+  // history/source request finishes. The real player replaces this view once a
+  // source has been selected, so the click feels instant even on slow networks.
+  function openPlayerPending(title, context, options = {}) {
+    stopVideoPlayback();
+    modal.classList.remove("detail-fullscreen");
+    modalBody.classList.add("player-mode", "player-immersive");
+    modal.classList.add("player-mode", "player-immersive");
+    state.playerContext = context || null;
+    state.playerPending = true;
+    if (!modal.open && !modal.hasAttribute("open")) openDialog(modal);
+    const errorText = String(options.error || "");
+    const body = errorText
+      ? `<div class="player-pending is-error">
+          <div class="player-pending-title">暂时无法自动播放</div>
+          <p class="muted small">${esc(errorText)}</p>
+          <div class="chips">
+            ${options.manualName ? `<button class="btn small primary" type="button" data-action="watch-online" data-name="${esc(options.manualName)}">手动选择来源</button>` : ""}
+            <button class="btn small" type="button" data-action="player-back">返回详情</button>
+          </div>
+        </div>`
+      : `<div class="player-pending">
+          <span class="spin"></span>
+          <div class="muted small">${esc(options.message || "正在选择播放来源…")}</div>
+        </div>`;
+    // Build the complete player page up front exactly like entering a cached
+    // video, except the video area shows a loading indicator. Only the source
+    // itself is still being fetched.
+    const localContext = !state.playerContext || state.playerContext.kind === "local";
+    const localEpisodes = (state.playerContext && Array.isArray(state.playerContext.episodes)) ? state.playerContext.episodes : [];
+    const pendingSources = !errorText && localContext && !localEpisodes.length ? cachedWatchSourcesFor(title) : [];
+    const panel = playerPanelTemplate(state.playerContext, { hideInfo: true, pending: !errorText, pendingSources });
+    const controls = playerControlsTemplate(state.playerContext);
+    const current = state.playerContext || {};
+    const contextBadge = !state.playerContext ? "" : state.playerContext.kind === "online"
+      ? `<span class="badge good">${esc(state.playerContext.rule || "在线")}${state.playerContext.sourceName ? ` · ${esc(state.playerContext.sourceName)}` : ""}</span>`
+      : Number(current.openListCount) > 0
+        ? `<span class="badge good">${(current.episodes || []).length - Number(current.openListCount)} 本地 · ${Number(current.openListCount)} 网盘</span>`
+        : `<span class="badge good">已缓存 ${(current.episodes || []).length} 集</span>`;
+    modalBody.innerHTML = `
+      <div class="player-page">
+        <div class="player-page-head">
+          <button class="btn small" type="button" data-action="player-back" aria-label="返回" title="返回">←</button>
+          <div class="player-head-info">
+            <h2>${esc(title || "播放")}</h2>
+            <div class="player-head-badges"><span class="badge">正在加载播放来源</span>${contextBadge}</div>
+          </div>
+          <div class="spacer"></div>
+          <div class="player-head-actions">
+            <button class="btn small" type="button" data-action="player-back">返回详情</button>
+          </div>
+        </div>
+        <div class="player-layout ${panel ? "" : "no-panel"}">
+          <div class="player-main">
+            <div class="player-wrap">${body}</div>
+            ${controls}
+            <div class="player-meta">${errorText ? "可手动选择来源，或返回详情页。" : "正在后台搜索并测试播放来源，选中后会自动开始播放。"}</div>
+            <div class="panel player-fallback hidden" id="player-fallback"></div>
+          </div>
+          ${panel}
+        </div>
+      </div>`;
+    bindPlayerEpisodeControls();
+    startWatchDownloadPolling();
+    // Warm the comments tab while the source search runs so the panel is
+    // already populated when the viewer opens it.
+    if (Number(current.subjectId) > 0) ensurePlayerComments().catch(() => {});
+  }
+
   function openPlayer(path, title, absolute = false, context = null) {
     stopVideoPlayback();
     modal.classList.remove("detail-fullscreen");
@@ -2946,14 +3263,15 @@
     modal.classList.add("player-mode");
     state.playerContext = context && (context.kind === "online" || Array.isArray(context.episodes)) ? context : null;
     const online = !!(state.playerContext && state.playerContext.kind === "online");
+    const embed = !!(state.playerContext && state.playerContext.embed);
     // Both local and online playback use the full-bleed player layout so the
     // video always fills the available frame (the left nav rail stays visible).
     modalBody.classList.add("player-immersive");
     modal.classList.add("player-immersive");
-    if (online) startWatchDownloadPolling();
     const prefs = playerPrefs();
     const episodeLabel = playerEpisodeLabel(title);
     const episodeBadge = episodeLabel ? `<span class="badge good">${esc(episodeLabel)}</span>` : "";
+    const embedBadge = embed ? '<span class="badge warn">网页播放</span>' : "";
     const contextBadge = !state.playerContext ? "" : state.playerContext.kind === "online"
       ? `<span class="badge good">${esc(state.playerContext.rule || "在线")}${state.playerContext.sourceName ? ` · ${esc(state.playerContext.sourceName)}` : ""}</span>`
       : state.playerContext.kind === "openlist"
@@ -2976,7 +3294,7 @@
           <button class="btn small" type="button" data-action="player-back" aria-label="返回" title="返回">←</button>
           <div class="player-head-info">
             <h2>${esc(title || "播放")}</h2>
-            <div class="player-head-badges">${episodeBadge}${contextBadge}</div>
+            <div class="player-head-badges">${episodeBadge}${embedBadge}${contextBadge}</div>
           </div>
           <div class="spacer"></div>
           <div class="player-head-actions">
@@ -2986,9 +3304,13 @@
         </div>
         <div class="player-layout ${panel ? "" : "no-panel"}">
           <div class="player-main">
-            <div class="player-wrap"><video class="player" id="player-video" controls controlslist="nofullscreen nodownload noremoteplayback" autoplay playsinline preload="metadata"></video></div>
+            <div class="player-wrap ${embed ? "player-embed-wrap" : ""}">${embed
+              ? `<iframe class="player player-embed" src="${esc(src)}" allow="autoplay; fullscreen; picture-in-picture" referrerpolicy="no-referrer" allowfullscreen></iframe>`
+              : `<video class="player" id="player-video" controls controlslist="nofullscreen nodownload noremoteplayback" autoplay playsinline preload="metadata"></video>`}</div>
             ${playerControlsTemplate(state.playerContext)}
-            <div class="player-meta">${isHLS ? "HLS 流媒体需要浏览器支持；已尝试使用 hls.js。" : "浏览器不支持的格式（如 MKV）请使用新窗口打开或本地播放器。"}</div>
+            <div class="player-meta">${embed
+              ? "该来源通过网页播放器直接播放，进度记录、弹幕和倍速控制可能不可用；如无法播放可点「新窗口打开」。"
+              : isHLS ? "HLS 流媒体需要浏览器支持；已尝试使用 hls.js。" : "浏览器不支持的格式（如 MKV）请使用新窗口打开或本地播放器。"}</div>
             <div class="panel player-fallback hidden" id="player-fallback"></div>
           </div>
           ${panel}
@@ -2996,6 +3318,18 @@
       </div>
     `;
     if (!modal.open && !modal.hasAttribute("open")) openDialog(modal);
+    resetPlayerComments(state.playerContext);
+    // Prefetch this episode's comments in the background; the cached payload
+    // makes the 评论 tab instant instead of waiting for Bangumi.
+    if (state.playerContext && Number(state.playerContext.subjectId) > 0) ensurePlayerComments().catch(() => {});
+    bindPlayerEpisodeControls();
+    startWatchDownloadPolling();
+    if (embed) {
+      // The external player owns the iframe. Keyboard shortcuts and the
+      // danmaku overlay cannot reach into it, so only the sidebar controls
+      // (episodes / sources / comments) stay active.
+      return;
+    }
     const video = document.getElementById("player-video");
     if (!video) return;
     video.style.objectFit = prefs.fit;
@@ -3011,16 +3345,26 @@
         video.addEventListener("loadedmetadata", () => { try { video.playbackRate = prefs.rate; } catch (_) {} }, { once: true });
       }
     }
-    bindPlayerEpisodeControls();
     const playerWrap = modalBody.querySelector(".player-wrap");
     if (playerWrap) {
       state.danmakuLayer = new DanmakuLayer(video, playerWrap);
       bindDanmakuSettings();
       loadPlayerDanmaku(state.playerContext);
     }
-    resetPlayerComments(state.playerContext);
     bindPlayerKeys(video);
     let errorHandler = null;
+    const showPlayerFallback = (message) => {
+      const fallback = document.getElementById("player-fallback");
+      if (!fallback) return;
+      fallback.innerHTML = `
+        <div class="title">${esc(title || "视频")}${episodeLabel ? ` · ${esc(episodeLabel)}` : ""}</div>
+        <p class="muted small" style="margin:6px 0 10px">${esc(message || "浏览器无法直接播放这个格式（常见于 MKV / HEVC）。可以改用本地播放器，或手动在新窗口打开。")}</p>
+        <div class="chips">
+          ${localPath ? `<button class="btn small primary" data-action="play-local-player" data-path="${esc(localPath)}">本地播放器</button>` : ""}
+          <button class="btn small" data-action="player-open-window" data-src="${esc(src)}">新窗口打开</button>
+        </div>`;
+      fallback.classList.remove("hidden");
+    };
     const attach = () => {
       if (errorHandler) {
         try { video.removeEventListener("error", errorHandler); } catch (_) {}
@@ -3028,19 +3372,33 @@
       const onError = () => {
         try {
           video.removeEventListener("error", onError);
+          const context = state.playerContext;
+          // Auto-selected sources are tested on the player page itself: when
+          // one cannot play, try the next matching source for the same
+          // episode before showing the manual fallback.
+          if (context && context.kind === "online" && context.auto) {
+            toast("当前来源无法播放，正在自动测试下一个来源…", "warn", 3600);
+            autoPlayNextSource(context).then((switched) => {
+              if (!switched) showPlayerFallback("已测试所有可用来源，但都无法在浏览器中直接播放。可以使用本地播放器或新窗口打开。");
+            }).catch(() => showPlayerFallback());
+            return;
+          }
+          // The detail page's main watch button prefers a cached local file.
+          // Browsers cannot decode every container/codec, so when the local
+          // file fails, fall back to the automatic online-search flow instead
+          // of leaving a dead player on screen.
+          if (context && context.kind === "local" && context.localAutoFallback) {
+            const autoName = String(context.name || (state.detail ? detailName() : "") || "").trim();
+            const autoEpisode = Math.max(1, Math.floor(Number(context.autoEpisode || context.episode) || 1));
+            toast("本地文件无法直接播放，正在自动测试在线来源…", "warn", 3600);
+            startWatchingAuto(autoName, autoEpisode).then((switched) => {
+              if (!switched) showPlayerFallback("本地文件无法在浏览器中直接播放，在线来源也不可用。可以使用本地播放器或新窗口打开。");
+            }).catch(() => showPlayerFallback());
+            return;
+          }
           // Never jump to a new tab on our own: show the episode and let the
           // viewer choose the fallback (external player or manual new window).
-          const fallback = document.getElementById("player-fallback");
-          if (fallback) {
-            fallback.innerHTML = `
-              <div class="title">${esc(title || "视频")}${episodeLabel ? ` · ${esc(episodeLabel)}` : ""}</div>
-              <p class="muted small" style="margin:6px 0 10px">浏览器无法直接播放这个格式（常见于 MKV / HEVC）。可以改用本地播放器，或手动在新窗口打开。</p>
-              <div class="chips">
-                ${localPath ? `<button class="btn small primary" data-action="play-local-player" data-path="${esc(localPath)}">本地播放器</button>` : ""}
-                <button class="btn small" data-action="player-open-window" data-src="${esc(src)}">新窗口打开</button>
-              </div>`;
-            fallback.classList.remove("hidden");
-          }
+          showPlayerFallback();
           toast("该视频无法在浏览器中直接播放，请选择本地播放器或新窗口打开", "warn", 5600);
         } catch (_) {}
       };
@@ -3718,7 +4076,7 @@
   }
 
   async function deleteShow(name) {
-    if (!confirm(`确认取消订阅「${name}」？同时会清除其 Bangumi 收藏状态（想看/看过/在看/搁置/抛弃）。`)) return;
+    if (!confirm(`确认将「${name}」标记为未追？同时会清除其 Bangumi 收藏状态（想看/看过/在看/搁置/抛弃）。`)) return;
     const subjectId = state.detail.subjectId;
     const payload = await api("/api/admin/delete", { method: "POST", body: { bangumi: name, ...(subjectId ? { subject_id: subjectId } : {}) }, admin: true });
     if (subjectId) clearedCollections.add(subjectId);
@@ -3732,11 +4090,11 @@
     }
     closeDialog(modal);
     if (payload && payload.collection_error) {
-      toast(`已取消订阅，但清除 Bangumi 收藏失败：${payload.collection_error}`, "warn", 7000);
+      toast(`已标记为未追，但清除 Bangumi 收藏失败：${payload.collection_error}`, "warn", 7000);
     } else if (payload && Number(payload.subject_id || 0) > 0) {
-      toast("已取消订阅，并已清除 Bangumi 收藏状态", "good", 5200);
+      toast("已标记为未追，并已清除 Bangumi 收藏状态", "good", 5200);
     } else {
-      toast("已取消订阅", "good");
+      toast("已标记为未追", "good");
     }
     await renderRoute(true);
   }
@@ -4905,7 +5263,7 @@
             const episodeLabel = episodeLoading ? "更新中" : episodeError ? "重试" : "更新集数";
             const episodeButton = `<button class="btn small ${episodeError ? "" : "ghost"} calendar-ep-refresh" type="button" data-action="calendar-refresh-episode" data-name="${esc(item.name)}" ${episodeLoading ? "disabled" : ""} title="${esc(episodeError ? `上次更新失败：${episodeError}` : "只更新这部番剧的已更新集数")}">${episodeLoading ? '<span class="spin" style="width:10px;height:10px"></span> ' : ""}${esc(episodeLabel)}</button>`;
             return `
-            <article class="show-card" data-action="open-calendar-item" data-name="${esc(item.name)}" data-cover="${esc(item.cover || "")}" data-day="${esc(item.update_day || "")}" data-list-day="${esc(day)}" data-card-index="${index}" data-episode="${Number(item.episode || 0)}" data-subtitles="${esc((item.subtitle_group || []).join(","))}" data-status="${Number(item.status || 0)}">
+            <article class="show-card calendar-card" data-action="open-calendar-item" data-name="${esc(item.name)}" data-cover="${esc(item.cover || "")}" data-day="${esc(item.update_day || "")}" data-list-day="${esc(day)}" data-card-index="${index}" data-episode="${Number(item.episode || 0)}" data-subtitles="${esc((item.subtitle_group || []).join(","))}" data-status="${Number(item.status || 0)}">
               <div class="cover-wrap">
                 <div class="cover-fallback">${esc((item.name || "?").slice(0, 1))}</div>
                 ${coverImgTag(coverURL(item.cover), "", "cover", "", index < 8)}
@@ -6421,6 +6779,10 @@
 
   let detailPrefetchTimer = null;
   let lastDetailOpenAt = 0;
+  const prefetchedEpisodeComments = new Set();
+  let detailWatchSourcesKey = "";
+  let detailWatchSourceCache = { name: "", sources: [], at: 0 };
+  const detailWatchChapterCache = new Map();
 
   // In-memory detail cache. It is populated by normal detail requests and by
   // background prefetches for the adjacent cards, so previous/next remains
@@ -6528,8 +6890,9 @@
     const subjectId = Number(detail.subjectId || local.subject_id || 0);
     if (!local.bangumi_name && !local.name) return;
     if (!name && !subjectId) return;
-    detail.history = { items: [], loading: true, error: "" };
+    detail.history = { items: [], loading: true, loaded: false, error: "" };
     if (detail.tab === "overview") renderDetail();
+    else updateDetailHistoryLine();
     const query = new URLSearchParams();
     if (subjectId > 0) query.set("subject_id", String(subjectId));
     if (name) query.set("name", name);
@@ -6539,14 +6902,23 @@
       state.detail.history = {
         items: Array.isArray(payload.items) ? payload.items : [],
         loading: false,
+        loaded: true,
         error: "",
       };
     } catch (err) {
       if (err && err.name === "AbortError") return;
       if (!state.detail || state.detail._requestId !== requestId) return;
-      state.detail.history = { items: [], loading: false, error: err.message || String(err) };
+      state.detail.history = { items: [], loading: false, loaded: true, error: err.message || String(err) };
     }
-    if (state.detail && state.detail.tab === "overview") renderDetail();
+    if (!state.detail) return;
+    // The pre-play page resumes the newest recorded episode; warm its comments
+    // as well so the player panel is instant on the first open.
+    const latest = (state.detail.history.items || []).find((item) => Number(item.episode) > 0);
+    if (latest && state.detail.subjectId) {
+      prefetchEpisodeComments(state.detail.subjectId, Math.floor(Number(latest.episode) || 0));
+    }
+    if (state.detail.tab === "overview") renderDetail();
+    else updateDetailHistoryLine();
   }
 
   async function openSubjectDetail(options = {}) {
@@ -6576,7 +6948,7 @@
       name,
       tab: "overview",
       sections: {},
-      history: { items: [], loading: false, error: "" },
+      history: { items: [], loading: false, loaded: false, error: "" },
       collectionType: local && local.bangumi_name ? Number(local.collection_type || 3) : 0,
       collectionLoaded: false,
       navItems,
@@ -6642,9 +7014,17 @@
         }
       }
       if (alive()) loadDetailHistory(requestId, controller.signal);
+      if (alive()) loadDetailEpisodes();
       if (!alive() || !state.detail.subjectId) return;
       renderDetail();
       if (state.token && !localOnly) loadCollectionType(state.detail.subjectId, controller.signal).catch(() => {});
+      // Warm the pre-play page's network data (sources and episode comments)
+      // while the viewer is still reading the detail page.
+      timers.push(setTimeout(() => {
+        if (!alive()) return;
+        prefetchDetailWatchSources();
+        if (state.detail.subjectId) prefetchEpisodeComments(state.detail.subjectId, 1);
+      }, 800));
       // Prefetch sections lazily; local-only navigation never touches the network.
       const hasLocalDetail = localOnly || !!((state.detail.local && (state.detail.local.downloaded || (state.detail.local.player && Object.keys(state.detail.local.player).length))));
       const prefetchDelay = hasLocalDetail ? 500 : 200;
@@ -6720,6 +7100,40 @@
     return subject.name_cn || subject.name || local.bangumi_name || local.name || state.detail.name || "番剧详情";
   }
 
+  // Aliases that are used when searching for the anime. The displayed title
+  // and the original Japanese name (shown under the title) are not aliases.
+  function detailAliasList() {
+    if (!state.detail) return [];
+    const subject = state.detail.subject || {};
+    const local = state.detail.local || {};
+    const display = detailName();
+    const seen = new Set([display]);
+    const original = String(subject.name || "").trim();
+    if (original) seen.add(original);
+    const values = [];
+    const push = (value) => {
+      const text = String(value || "").trim();
+      if (!text || seen.has(text)) return;
+      seen.add(text);
+      values.push(text);
+    };
+    push(local.display_name);
+    push(subject.name_cn);
+    const custom = Array.isArray(local.custom_aliases) ? local.custom_aliases : [];
+    custom.forEach(push);
+    const localAliases = Array.isArray(local.aliases) ? local.aliases : [];
+    localAliases.forEach(push);
+    const aliases = Array.isArray(subject.aliases) ? subject.aliases : [];
+    aliases.forEach(push);
+    return values;
+  }
+
+  function openDetailAliasesMenu(anchor) {
+    const aliases = detailAliasList();
+    if (!aliases.length) return;
+    openFloatingMenu(anchor, aliases.map((label) => ({ label })));
+  }
+
   function detailCover() {
     const subject = state.detail.subject || {};
     const local = state.detail.local || {};
@@ -6754,38 +7168,207 @@
     await openSubjectDetail({ ...items[next], navItems: items, navIndex: next, localOnly: true, navDelta: Number(delta || 0) });
   }
 
+  function detailHistorySummary(local) {
+    if (!local || !local.bangumi_name) return "";
+    const history = (state.detail && state.detail.history) || {};
+    const items = Array.isArray(history.items) ? history.items : [];
+    const latest = items[0] || null;
+    if (latest) {
+      const percent = historyProgressPercent(latest);
+      const percentText = percent > 0 && !latest.finished ? `（${percent}%）` : "";
+      const finished = items.filter((item) => item.finished).length;
+      return `<span class="badge muted">观看历史</span><span class="muted small">上次观看 EP ${esc(formatEpisodeNumber(latest.episode))} · ${esc(historyProgressText(latest))}${percentText}</span><span class="muted small">已看 ${items.length} 集${finished ? ` · ${finished} 集已看完` : ""}</span>`;
+    }
+    if (history.loading || !history.loaded) return `<span class="badge muted">观看历史</span><span class="muted small">正在读取观看记录…</span>`;
+    if (history.error) return `<span class="badge muted">观看历史</span><span class="muted small">观看记录暂时不可用</span>`;
+    return `<span class="badge muted">观看历史</span><span class="muted small">暂无观看记录</span>`;
+  }
+
+  // Update only the hero summary so loading history never rebuilds the whole
+  // detail body (and never resets scroll while another tab is open).
+  function updateDetailHistoryLine() {
+    if (!state.detail) return;
+    const line = detailHistorySummary(state.detail.local || {});
+    const host = modalBody.querySelector(".detail-hero-history");
+    if (host) {
+      host.innerHTML = line;
+      host.style.display = line ? "" : "none";
+      return;
+    }
+    if (!line) return;
+    const chips = modalBody.querySelector(".detail-hero-chips");
+    if (!chips) return;
+    const div = document.createElement("div");
+    div.className = "chips detail-hero-history";
+    div.innerHTML = line;
+    chips.insertAdjacentElement("afterend", div);
+  }
+
+  function detailAirDateLabel(value) {
+    const match = /^(\d{4})-(\d{1,2})/.exec(String(value || ""));
+    if (!match) return String(value || "");
+    return `${match[1]} 年 ${Number(match[2])} 月`;
+  }
+
+  function detailInfoMatch(subject) {
+    return /(\d+)\s*[话話集]\s*\/\s*(\d{4})[年-](\d{1,2})(?:[月-](\d{1,2}))?/.exec(String((subject && subject.info) || ""));
+  }
+
+  function detailEpisodeTotal(subject) {
+    const explicit = Number(subject && subject.eps) || 0;
+    if (explicit > 0) return explicit;
+    const match = detailInfoMatch(subject || {});
+    return match ? Number(match[1]) || 0 : 0;
+  }
+
+  function detailAirDate(subject) {
+    const explicit = String((subject && subject.date) || "").trim();
+    if (explicit) return explicit;
+    const match = detailInfoMatch(subject || {});
+    if (!match) return "";
+    return `${match[2]}-${match[3]}${match[4] ? `-${match[4]}` : ""}`;
+  }
+
+  function estimateAiredEpisodes(dateStr, total) {
+    const match = /^(\d{4})-(\d{1,2})(?:-(\d{1,2}))?/.exec(String(dateStr || ""));
+    if (!match) return 0;
+    const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3] || 1));
+    if (Number.isNaN(date.getTime())) return 0;
+    const now = Date.now();
+    if (date.getTime() > now) return 0;
+    const weeks = Math.floor((now - date.getTime()) / (7 * 24 * 60 * 60 * 1000)) + 1;
+    return total > 0 ? Math.max(0, Math.min(total, weeks)) : Math.max(0, weeks);
+  }
+
+  function detailSummaryText(subject) {
+    return String((subject && subject.summary) || "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  function detailCollectionLabel() {
+    const type = Number((state.detail && state.detail.collectionType) || 0);
+    const found = collectionTypes.find(([value]) => value === type);
+    return found ? found[1] : "";
+  }
+
+  function localRatings() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem("uani_ratings") || "{}");
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function localRatingFor(subjectId) {
+    const value = Number(localRatings()[String(Number(subjectId) || 0)] || 0);
+    return Math.max(0, Math.min(10, value));
+  }
+
+  function saveLocalRating(subjectId, value) {
+    const id = String(Number(subjectId) || 0);
+    if (!id || id === "0") return;
+    const map = localRatings();
+    if (Number(value) > 0) map[id] = Math.max(1, Math.min(10, Number(value)));
+    else delete map[id];
+    localStorage.setItem("uani_ratings", JSON.stringify(map));
+  }
+
+  function openDetailRatingMenu(anchor) {
+    if (!state.detail || !state.detail.subjectId) return;
+    const subjectId = Number(state.detail.subjectId);
+    const current = localRatingFor(subjectId);
+    const items = [];
+    for (let value = 10; value >= 1; value--) {
+      items.push({
+        label: `${value} 分`,
+        active: value === current,
+        action: () => {
+          saveLocalRating(subjectId, value);
+          toast(`已评分：${value} 分`, "good", 3000);
+          renderDetail();
+        },
+      });
+    }
+    if (current > 0) {
+      items.push({
+        label: "清除评分",
+        danger: true,
+        action: () => {
+          saveLocalRating(subjectId, 0);
+          toast("已清除评分", "good", 3000);
+          renderDetail();
+        },
+      });
+    }
+    openFloatingMenu(anchor, items);
+  }
+
   function renderDetail() {
     // Late async detail responses must never overwrite an open player. The
     // player can be launched from the source popup before every detail request
     // has settled, so guard here instead of relying on call ordering.
     if (!state.detail) return;
+    if (state.playerPending && modalBody.querySelector(".player-pending")) return;
     if (modal.classList.contains("player-mode") && modalBody.querySelector("#player-video")) return;
     const subject = state.detail.subject || {};
     const local = state.detail.local || {};
     const name = detailName();
     const cover = detailCover();
+    const aliasValues = detailAliasList();
+    const aliasButton = aliasValues.length ? `
+      <button class="detail-alias-btn" type="button" data-action="detail-aliases" title="${esc(aliasValues.join(" / "))}" aria-label="查看别名">
+        <span class="detail-alias-text">${esc(aliasValues[0])}</span>
+        ${aliasValues.length > 1 ? `<span class="detail-alias-more">+${aliasValues.length - 1}</span>` : ""}
+      </button>` : "";
     const score = Number(subject.score || local.score || 0);
-    const metaTags = (subject.meta_tags || []).map((tag) => `<button class="badge muted clickable" type="button" style="border:0" data-action="search-tag" data-tag="${esc(tag)}" title="在番剧搜索中查找「${esc(tag)}」">${esc(tag)}</button>`).join("");
+    const platform = typeof subject.platform === "string"
+      ? subject.platform
+      : (subject.platform && (subject.platform.typeCN || subject.platform.type)) || "";
+    const history = state.detail.history || {};
+    const historyItems = Array.isArray(history.items) ? history.items : [];
+    const latestHistory = historyItems[0] || null;
+    const collectionLabel = detailCollectionLabel() || (local.bangumi_name ? "在看" : "");
+    const myRating = state.detail.subjectId ? localRatingFor(state.detail.subjectId) : 0;
+    const totalEpisodes = detailEpisodeTotal(subject);
+    const airDate = detailAirDate(subject);
+    const collectionStats = subject.collection_stats && typeof subject.collection_stats === "object" ? subject.collection_stats : null;
     const openListLine = local.openlist_matched && !local.bangumi_name && !local.name
       ? `<span class="badge">OpenList</span><span class="muted small">已匹配 ${localPlayerEntries().length} 集</span>`
       : "";
-    const localLine = local.bangumi_name
-      ? `<span class="badge">订阅中</span><span class="muted small">更新日 ${esc(dayName(local.update_day))} · EP ${Number(local.episode || 0)}</span>`
-      : local.name
-        ? `<span class="badge">放送日历</span><span class="muted small">${esc(dayName(local.update_day || ""))} · EP ${Number(local.episode || 0)}</span>`
-        : openListLine;
-    // Keep the original Bangumi collection switcher: every status stays one
-    // click away instead of hiding behind a popup.
-    const collection = state.detail.subjectId ? `
-      <div class="collection-switch detail-collection-switch">
-        <span class="muted small">Bangumi 收藏</span>
-        ${collectionTypes.map(([value, label]) => `<button class="seg-btn ${Number(state.detail.collectionType) === value ? "active" : ""}" data-action="set-collection" data-type="${value}">${label}</button>`).join("")}
-        <span class="muted small detail-collection-note">状态会立即保存在本地，并在连接 Bangumi 后自动同步</span>
-      </div>` : "";
+    const localLine = !local.bangumi_name && local.name
+      ? `<span class="badge">放送日历</span><span class="muted small">${esc(dayName(local.update_day || ""))} · EP ${Number(local.episode || 0)}</span>`
+      : !local.bangumi_name
+        ? openListLine
+        : "";
+    const airedEpisodes = estimateAiredEpisodes(airDate, totalEpisodes);
+    const airingBits = [];
+    if (airDate && airedEpisodes > 0) airingBits.push(`连载至 ${airedEpisodes}`);
+    if (totalEpisodes > 0) airingBits.push(`全 ${totalEpisodes} 话`);
+    if (local.bangumi_name && local.update_day) airingBits.push(`更新日 ${dayName(local.update_day)}`);
+    const airingText = airingBits.join(" · ");
+    const historyLine = detailHistorySummary(local);
+    // Animeko-style collection button: one pill shows the current Bangumi
+    // status and opens every status (plus 未追) in a compact popover. All
+    // states are still saved locally first, so no Bangumi login is required.
+    const collectPill = (state.detail.subjectId || local.bangumi_name) ? `
+      <button class="detail-collect-pill${collectionLabel ? " is-active" : ""}" type="button" data-action="detail-collection-menu" aria-haspopup="menu" title="设置 Bangumi 收藏状态">
+        <span class="detail-collect-icon">${collectionLabel ? "♥" : "♡"}</span>
+        <span>${esc(collectionLabel || "收藏")}</span>
+        <span class="detail-collect-caret">▾</span>
+      </button>` : "";
+    const collectionStatsLine = collectionStats
+      ? `<div class="detail-collection-stats">${Number(collectionStats.collect || 0).toLocaleString("zh-CN")} 收藏 · ${Number(collectionStats.doing || 0).toLocaleString("zh-CN")} 在看 · ${Number(collectionStats.dropped || 0).toLocaleString("zh-CN")} 抛弃</div>`
+      : "";
     const stars = Array.from({ length: 5 }, (_, index) => {
       const filled = score > 0 && index < Math.round(score / 2);
       return `<span class="${filled ? "" : "is-empty"}">★</span>`;
     }).join("");
+    const watchLabel = latestHistory && Number(latestHistory.episode) > 0
+      ? `继续观看 EP ${formatEpisodeNumber(latestHistory.episode)}`
+      : "开始观看";
     const navIndex = Number(state.detail.navIndex);
     const navItems = state.detail.navItems || [];
     const pager = navItems.length >= 2 && navIndex >= 0 ? `
@@ -6796,7 +7379,7 @@
       </div>` : "";
     const tabs = state.detail.subjectId ? `
       <div class="detail-tabs">
-        ${[["overview", "概览"], ["comments", "吐槽"], ["characters", "角色"], ["relations", "关联"], ["staff", "制作人员"]].map(([key, label]) => `<button class="tab ${state.detail.tab === key ? "active" : ""}" data-action="detail-tab" data-tab="${key}">${label}</button>`).join("")}
+        ${[["overview", "详情"], ["comments", "吐槽"], ["characters", "角色"], ["relations", "关联"], ["staff", "制作人员"]].map(([key, label]) => `<button class="tab ${state.detail.tab === key ? "active" : ""}" data-action="detail-tab" data-tab="${key}">${label}</button>`).join("")}
       </div>` : "";
     modalBody.innerHTML = `
       <div class="detail-page">
@@ -6806,6 +7389,7 @@
             <button class="icon-btn overlay" type="button" data-action="detail-back" aria-label="返回">←</button>
             <div class="spacer"></div>
             ${pager}
+            ${subject.url ? `<a class="icon-btn overlay" href="${esc(subject.url)}" target="_blank" rel="noopener" aria-label="打开 bgm.tv" title="打开 bgm.tv">↗</a>` : ""}
           </div>
           <div class="detail-hero-inner">
             <div class="detail-hero-row">
@@ -6814,31 +7398,46 @@
                 ${cover ? coverImgTag(cover, name, "detail-cover", `data-action="open-image" data-src="${esc(cover)}" data-title="${esc(name)}"`, true) : ""}
               </div>
               <div class="detail-hero-meta">
-                <h1 class="detail-hero-title">${esc(name)}</h1>
-                <div class="detail-hero-info">
-                  ${subject.date ? `<div class="detail-info-group"><div class="detail-info-label">放送开始:</div><div class="detail-info-value">${esc(subject.date)}</div></div>` : ""}
-                  ${state.detail.subjectId ? `<div class="detail-info-group"><div class="detail-info-label">评分:</div><div class="detail-info-value detail-rating"><span class="score">${score > 0 ? score.toFixed(1) : "暂无"}</span><span class="detail-stars">${stars}</span>${subject.total ? `<span class="detail-votes">${Number(subject.total).toLocaleString("zh-CN")} 人评分</span>` : ""}</div></div>` : ""}
-                  ${subject.rank ? `<div class="detail-info-group"><div class="detail-info-label">Bangumi Ranked:</div><div class="detail-info-value">#${subject.rank}</div></div>` : ""}
+                <div class="detail-hero-head">
+                  <div class="detail-title-row">
+                    <h1 class="detail-hero-title">${esc(name)}</h1>
+                    ${aliasButton}
+                  </div>
                   ${subject.name && subject.name !== name ? `<div class="detail-original-name">${esc(subject.name)}</div>` : ""}
+                  <div class="detail-hero-pills">
+                    ${airDate ? `<span class="detail-pill">${esc(detailAirDateLabel(airDate))}</span>` : ""}
+                    ${platform ? `<span class="detail-pill">${esc(platform)}</span>` : ""}
+                    ${local.bangumi_name ? `<span class="detail-pill accent">订阅中</span>` : ""}
+                  </div>
+                  ${airingText ? `<div class="detail-airing-line">${esc(airingText)}</div>` : ""}
                 </div>
-                ${collection}
-                <div class="detail-hero-actions">
-                  <button class="btn" type="button" data-action="source-download" data-name="${esc(name)}" title="使用当前数据源搜索匹配种子并下载">数据源下载</button>
-                  ${state.detail.subjectId && !local.bangumi_name ? `<button class="btn small" type="button" data-action="add-kazumi-subject" data-id="${esc(state.detail.subjectId)}">添加订阅</button>` : ""}
-                  ${subject.url ? `<a class="btn small ghost" href="${esc(subject.url)}" target="_blank" rel="noopener">打开 bgm.tv</a>` : ""}
-                  ${local.bangumi_name ? `<button class="btn small danger" type="button" data-action="delete-show" data-name="${esc(local.bangumi_name)}">取消订阅</button>` : ""}
+                ${state.detail.subjectId ? `<div class="detail-rating-line">
+                  <span class="detail-score-big">${score > 0 ? score.toFixed(1) : "暂无"}</span>
+                  <span class="detail-stars">${stars}</span>
+                  <div class="detail-rating-meta">
+                    <button class="detail-my-rating${myRating ? " is-rated" : ""}" type="button" data-action="detail-rating" title="设置你的评分">你的评分${myRating ? `: ${myRating}` : ""}</button>
+                    ${subject.total ? `<span>${Number(subject.total).toLocaleString("zh-CN")} 人评分</span>` : ""}
+                    ${subject.rank ? `<span>Bangumi Ranked #${Number(subject.rank)}</span>` : ""}
+                  </div>
+                </div>` : ""}
+                ${localLine ? `<div class="chips detail-hero-chips">${localLine}</div>` : ""}
+                ${historyLine ? `<div class="chips detail-hero-history">${historyLine}</div>` : ""}
+                ${collectionStatsLine}
+                <div class="detail-primary-actions">
+                  ${collectPill}
+                  <button class="detail-watch-btn" type="button" data-action="start-watching" data-name="${esc(name)}"><span class="detail-fab-icon">▶</span>${esc(watchLabel)}</button>
+                  <button class="btn small detail-source-download-btn" type="button" data-action="source-download" data-name="${esc(name)}" title="使用当前数据源搜索匹配种子并下载">数据源下载</button>
                 </div>
-                <div class="chips detail-hero-chips">${localLine}</div>
               </div>
             </div>
           </div>
         </header>
-        ${metaTags ? `<div class="detail-subbar"><div class="chips">${metaTags}</div></div>` : ""}
         ${tabs}
         <div class="detail-body" id="detail-body">${renderDetailBody()}</div>
-        <button class="detail-fab" type="button" data-action="start-watching" data-name="${esc(name)}"><span class="detail-fab-icon">▶</span>开始观看</button>
       </div>
     `;
+    bindDetailEpisodeStills(modalBody);
+    scheduleInlineEpisodeSync();
   }
 
   function renderDetailBody() {
@@ -6856,72 +7455,8 @@
 
   function renderDetailOverview() {
     const subject = state.detail.subject || {};
-    const local = state.detail.local || {};
-    let localBlock = "";
-    if (local.bangumi_name || local.name || local.openlist_matched) {
-      const hasLocalMeta = !!(local.bangumi_name || local.name);
-      const player = local.player || {};
-      const episodes = Object.keys(player).sort((a, b) => Number(a) - Number(b));
-      const history = state.detail.history || {};
-      const historyItems = Array.isArray(history.items) ? history.items : [];
-      const watchedByEpisode = new Map();
-      for (const item of historyItems) {
-        const episode = Number(item.episode) || 0;
-        if (episode > 0 && !watchedByEpisode.has(episode)) watchedByEpisode.set(episode, item);
-      }
-      const latestHistory = historyItems[0] || null;
-      const finishedCount = historyItems.filter((item) => item.finished).length;
-      let historyBlock = "";
-      if (historyItems.length && latestHistory) {
-        const latestPercent = historyProgressPercent(latestHistory);
-        const latestText = historyProgressText(latestHistory);
-        const episodeChips = historyItems
-          .slice()
-          .sort((a, b) => (Number(a.episode) || 0) - (Number(b.episode) || 0))
-          .map((item) => `<span class="badge ${item.finished ? "good" : "muted"}" title="${esc(historyProgressText(item))}">EP ${esc(formatEpisodeNumber(item.episode))}</span>`)
-          .join("");
-        historyBlock = `
-          <div class="panel-head" style="margin-top:14px"><h3>观看历史</h3><span class="muted small">已看 ${historyItems.length} 集${finishedCount ? ` · ${finishedCount} 集已看完` : ""}</span></div>
-          <div class="meta">
-            <div>上次观看：EP ${esc(formatEpisodeNumber(latestHistory.episode))} · ${esc(latestText)}${latestPercent > 0 && !latestHistory.finished ? `（${latestPercent}%）` : ""}</div>
-            <div>观看时间：${esc(formatTime(latestHistory.updated_time))}</div>
-          </div>
-          <div class="chips history-episode-chips" style="margin-top:10px">${episodeChips}</div>
-          <div style="margin-top:10px"><button class="btn small" data-action="go-history">查看全部历史</button></div>`;
-      } else if (history.loading) {
-        historyBlock = `<div class="local-history-status muted small"><span class="spin"></span><span>正在读取观看历史…</span></div>`;
-      } else if (history.error) {
-        historyBlock = `<div class="local-history-status muted small">观看历史暂时不可用</div>`;
-      }
-      const episodeButtons = episodes.map((ep) => {
-        const label = formatEpisodeNumber(ep);
-        const watched = watchedByEpisode.get(Number(ep));
-        const watchedClass = watched ? " is-watched" : "";
-        const watchedTitle = watched ? ` title="${esc(`已看：${historyProgressText(watched)}`)}"` : "";
-        return `<button class="episode-btn${watchedClass}"${watchedTitle} data-action="play-episode" data-episode="${esc(label)}" data-title="${esc(local.bangumi_name || local.name || state.detail.name || "OpenList")} EP${esc(label)}" data-path="${esc(player[ep].path)}">${esc(label)}</button>`;
-      }).join("");
-      localBlock = `
-        <div class="panel" style="background:rgba(255,255,255,.03);margin-top:16px">
-          <div class="panel-head"><h3>${hasLocalMeta ? "本地信息" : "OpenList 剧集"}</h3><span class="badge muted">${local.bangumi_name ? "订阅" : local.name ? "日历" : "OpenList"}</span></div>
-          ${hasLocalMeta ? `<div class="meta">
-            ${local.bangumi_name ? `<div>名称：${esc(local.bangumi_name)}</div>` : ""}
-            ${local.display_name ? `<div>显示名：${esc(local.display_name)}</div>` : ""}
-            <div>更新日：${esc(dayName(local.update_day || ""))}</div>
-            <div>当前集数：EP ${Number(local.episode || 0)}</div>
-            ${local.bangumi_name ? `<div>已安装：${esc(episodeSummary(local, true))}</div>` : ""}
-            ${(local.subtitle_group || []).length ? `<div>字幕组：${esc((local.subtitle_group || []).join(" / "))}</div>` : ""}
-            ${local.regex ? `<div>正则过滤：<span class="mono">${esc(local.regex)}</span></div>` : ""}
-          </div>` : ""}
-          ${historyBlock}
-          ${episodes.length ? `<div class="panel-head" style="margin-top:14px"><h3>${hasLocalMeta ? "本地剧集" : "可播放剧集"}</h3><span class="muted small">${episodes.length} 集</span></div><div class="episode-grid">${episodeButtons}</div>` : ""}
-        </div>`;
-    }
-    const infoFields = Array.isArray(subject.info_fields) ? subject.info_fields : [];
-    const info = infoFields.length ? `
-      <div class="info-grid">
-        ${infoFields.map((field) => `<div class="info-key">${esc(field.key)}</div><div class="info-value">${esc(field.value || "-")}</div>`).join("")}
-      </div>` : "";
-    const tags = (subject.tags || []).slice(0, 24).map((tag) => `<button class="chip" type="button" style="padding:4px 9px" data-action="search-tag" data-tag="${esc(tag.name)}" title="在番剧搜索中查找「${esc(tag.name)}」">${esc(tag.name)}${tag.count ? ` <span class="muted">${tag.count}</span>` : ""}</button>`).join("");
+    const tagItems = Array.isArray(subject.tags) ? subject.tags : [];
+    const tags = tagItems.map((tag) => `<button class="detail-tag" type="button" data-action="search-tag" data-tag="${esc(tag.name)}" title="在番剧搜索中查找「${esc(tag.name)}」">${esc(tag.name)}${tag.count ? `<span class="count">${tag.count}</span>` : ""}</button>`).join("");
     const linkBlock = !state.detail.subjectId ? `
       <div class="panel" style="background:rgba(255,255,255,.03);margin-top:16px">
         <div class="panel-head"><h3>关联 Bangumi 条目</h3></div>
@@ -6931,26 +7466,31 @@
           <button class="btn primary" data-action="link-bangumi-submit">关联</button>
         </div>
       </div>` : "";
-    const hasContent = !!(subject.summary || info || tags || localBlock);
+    const summaryText = detailSummaryText(subject);
+    const inlineEpisodes = detailInlineEpisodesHTML();
+    const hasContent = !!(summaryText || tags || inlineEpisodes);
     const loadingBlock = state.detail.loading && !hasContent ? `
       <div class="panel" style="background:rgba(255,255,255,.03);margin-top:16px">
         <div class="empty" style="padding:18px 10px"><span class="spin"></span><div class="muted small" style="margin-top:10px">正在加载番剧详情，请稍候…</div></div>
       </div>` : "";
     const emptyBlock = !state.detail.loading && !hasContent ? emptyState("◌", state.detail.loadError ? "详情暂时不可用，可稍后重试" : "暂无更多信息") : "";
-    const aliases = (subject.aliases || []).filter(Boolean);
     return `
-      ${subject.summary ? `
+      ${inlineEpisodes ? `<div id="detail-inline-episodes">${inlineEpisodes}</div>` : ""}
+      ${summaryText ? `
         <h3 class="h-section">简介</h3>
-        <div class="summary-card collapsed" id="detail-summary">${esc(subject.summary)}</div>
-        <button class="btn small summary-toggle" type="button" data-action="detail-summary-toggle">展开</button>` : ""}
-      ${tags ? `<h3 class="h-section">标签</h3><div class="chips">${tags}</div>` : ""}
-      ${aliases.length ? `<h3 class="h-section">别名</h3><div class="chips">${aliases.map((alias) => `<span class="chip">${esc(alias)}</span>`).join("")}</div>` : ""}
-      ${info ? `<h3 class="h-section">详细信息</h3>${info}` : ""}
-      ${localBlock}
+        <div class="summary-card collapsed" id="detail-summary">${esc(summaryText)}</div>
+        <button class="btn small summary-toggle" type="button" data-action="detail-summary-toggle">显示更多</button>` : ""}
+      ${tags ? `<h3 class="h-section">标签</h3><div class="chips detail-tags" id="detail-tags">${tags}</div>${tagItems.length > 8 ? `<button class="detail-show-more" type="button" data-action="detail-tags-toggle">显示更多</button>` : ""}` : ""}
       ${linkBlock}
       ${loadingBlock}
       ${emptyBlock}
     `;
+  }
+
+  function ratingStarsHTML(rate) {
+    const rating = Number(rate) || 0;
+    const filled = Math.max(0, Math.min(5, Math.round(rating / 2)));
+    return `<span class="review-stars">${Array.from({ length: 5 }, (_, index) => `<span class="${index < filled ? "" : "is-empty"}">★</span>`).join("")}</span>`;
   }
 
   function renderComments(section) {
@@ -6981,49 +7521,65 @@
           <button class="btn small" data-action="detail-retry" data-tab="comments">重新加载吐槽</button>
         </div>`;
     }
-    return `<div class="list">${items.map((item) => `
-      <div class="comment-row fade-in">
-        ${item.user && item.user.cover ? `<img class="avatar" src="${esc(coverURL(item.user.cover))}" referrerpolicy="no-referrer" loading="lazy" data-action="open-image" data-src="${esc(coverURL(item.user.cover))}" data-title="${esc(item.user.nickname || item.user.username || "")}" alt="" onerror="this.remove()" />` : `<div class="avatar avatar-fallback">${esc((item.user && (item.user.nickname || item.user.username) || "?").slice(0, 1))}</div>`}
-        <div class="grow" style="flex:1;min-width:0">
-          <div class="title">${esc(item.user && (item.user.nickname || item.user.username) || "匿名")} ${item.rate ? `<span class="badge warn">${item.rate} 分</span>` : ""}</div>
-          <div class="comment-text comment-body" data-comment-gallery style="line-height:1.6">${commentBodyHTML(item.comment || "")}</div>
-          <div class="sub">${esc(formatTime(item.updated_at))}</div>
+    return `<div class="review-grid">${items.map((item) => {
+      const name = item.user && (item.user.nickname || item.user.username) || "匿名";
+      return `<article class="review-card fade-in">
+        <div class="review-head">
+          <div class="review-avatar-wrap">
+            <div class="review-avatar-fallback">${esc(name.slice(0, 1))}</div>
+            ${item.user && item.user.cover ? `<img class="review-avatar" src="${esc(coverURL(item.user.cover))}" referrerpolicy="no-referrer" loading="lazy" data-action="open-image" data-src="${esc(coverURL(item.user.cover))}" data-title="${esc(name)}" alt="" onerror="this.style.display='none'" />` : ""}
+          </div>
+          <div class="review-author">
+            <div class="review-name">${esc(name)}</div>
+            <div class="review-time">${esc(formatTime(item.updated_at))}</div>
+          </div>
+          ${item.rate ? ratingStarsHTML(item.rate) : ""}
         </div>
-      </div>`).join("")}</div>`;
+        <div class="review-body comment-body" data-comment-gallery>${commentBodyHTML(item.comment || "")}</div>
+      </article>`;
+    }).join("")}</div>`;
   }
 
   function renderCharacters(section) {
     const items = section.items || [];
     if (!items.length) return emptyState("◌", "没有角色信息");
-    return `<div class="person-grid">${items.map((item) => `
-      <div class="person-card">
-        ${item.cover ? `<img class="person-cover" loading="lazy" src="${esc(coverURL(item.cover))}" data-action="open-image" data-src="${esc(coverURL(item.cover))}" data-title="${esc(item.name || "")}" alt="" onerror="this.remove()" />` : `<div class="person-cover person-fallback">${esc((item.name || "?").slice(0, 1))}</div>`}
-        <div class="person-name">${esc(item.name)}</div>
-        <div class="sub">${esc(item.relation || "")}</div>
-        ${(item.actors || []).length ? `<div class="sub">CV：${esc((item.actors || []).map((actor) => actor.name).join(" / "))}</div>` : ""}
-      </div>`).join("")}</div>`;
+    return `<div class="person-list">${items.map((item) => {
+      const actors = (item.actors || []).map((actor) => actor.name).filter(Boolean);
+      const subtitle = [item.relation || "", actors.length ? `CV：${actors.join(" / ")}` : ""].filter(Boolean).join(" · ");
+      return `<div class="person-row">
+        <div class="person-avatar-wrap">
+          <div class="person-avatar-fallback">${esc((item.name || "?").slice(0, 1))}</div>
+          ${item.cover ? `<img class="person-avatar" loading="lazy" src="${esc(coverURL(item.cover))}" data-action="open-image" data-src="${esc(coverURL(item.cover))}" data-title="${esc(item.name || "")}" alt="" onerror="this.style.display='none'" />` : ""}
+        </div>
+        <div class="person-text">
+          <div class="person-row-name">${esc(item.name)}</div>
+          ${subtitle ? `<div class="person-row-sub">${esc(subtitle)}</div>` : ""}
+        </div>
+      </div>`;
+    }).join("")}</div>`;
   }
 
   function renderRelations(section) {
     const items = section.items || [];
-    if (!items.length) return emptyState("◌", "没有关联条目");
-    return `<div class="grid card-grid">${items.map((item) => `
-      <article class="show-card" data-action="open-related-subject" data-id="${esc(item.id)}">
-        <div class="cover-wrap">
-          <div class="cover-fallback">${esc((item.name_cn || item.name || "?").slice(0, 1))}</div>
-          ${item.cover ? `<img class="cover" loading="lazy" src="${esc(coverURL(item.cover))}" alt="" onerror="this.remove()" />` : ""}
+    if (!items.length) return emptyState("◌", "没有关联");
+    return `<div class="related-grid">${items.map((item) => `
+      <article class="related-card" data-action="open-related-subject" data-id="${esc(item.id)}">
+        <div class="related-cover-wrap">
+          <div class="related-cover-fallback">${esc((item.name_cn || item.name || "?").slice(0, 1))}</div>
+          ${item.cover ? `<img class="related-cover" loading="lazy" src="${esc(coverURL(item.cover))}" alt="" onerror="this.remove()" />` : ""}
         </div>
-        <div class="show-meta"><div class="show-name">${esc(item.name_cn || item.name)}</div><div class="show-sub"><span class="badge muted">${esc(item.relation || "")}</span></div></div>
+        <div class="related-name">${esc(item.name_cn || item.name)}</div>
+        ${item.relation ? `<div class="related-relation">${esc(item.relation)}</div>` : ""}
       </article>`).join("")}</div>`;
   }
 
   function renderStaff(section) {
     const items = section.items || [];
     if (!items.length) return emptyState("◌", "没有制作人员信息");
-    return `<div class="list">${items.map((item) => `
-      <div class="row">
-        ${item.cover ? `<img class="avatar" src="${esc(coverURL(item.cover))}" data-action="open-image" data-src="${esc(coverURL(item.cover))}" data-title="${esc(item.name || "")}" alt="" onerror="this.remove()" />` : `<div class="avatar avatar-fallback">${esc((item.name || "?").slice(0, 1))}</div>`}
-        <div class="grow" style="flex:1;min-width:0"><div class="title">${esc(item.name)}</div><div class="sub">${esc(item.relation || "")}${item.eps ? ` · ${esc(item.eps)}` : ""}${(item.career || []).length ? ` · ${esc((item.career || []).join(", "))}` : ""}</div></div>
+    return `<div class="staff-grid">${items.map((item) => `
+      <div class="staff-cell">
+        <div class="staff-position">${esc(item.relation || "制作")}</div>
+        <div class="staff-name">${esc(item.name)}</div>
       </div>`).join("")}</div>`;
   }
 
@@ -7106,6 +7662,28 @@
     } catch (_) {}
   }
 
+  function openDetailCollectionMenu(anchor) {
+    if (!state.detail || !state.detail.subjectId) {
+      toast("该条目还没有关联 Bangumi ID", "warn");
+      return;
+    }
+    const current = Number(state.detail.collectionType || 0) || (state.detail.local && state.detail.local.bangumi_name ? 3 : 0);
+    const local = state.detail.local || {};
+    const items = collectionTypes.map(([value, label]) => ({
+      label,
+      active: value === current,
+      action: () => setCollection(value),
+    }));
+    if (local.bangumi_name) {
+      items.push({
+        label: "未追",
+        danger: true,
+        action: () => deleteShow(local.bangumi_name),
+      });
+    }
+    openFloatingMenu(anchor, items);
+  }
+
   async function setCollection(type) {
     if (!state.detail.subjectId) return;
     const subjectId = Number(state.detail.subjectId);
@@ -7185,6 +7763,402 @@
       .sort((a, b) => Number(a) - Number(b));
   }
 
+  function ensureDetailEpisodesDialog() {
+    if (detailEpisodesDialog) return detailEpisodesDialog;
+    detailEpisodesDialog = document.createElement("dialog");
+    detailEpisodesDialog.className = "dialog watch-dialog detail-episodes-dialog";
+    detailEpisodesDialog.innerHTML = `
+      <div class="watch-card" role="dialog" aria-modal="true">
+        <div class="sheet-header">
+          <div class="sheet-heading">
+            <div class="sheet-title" id="detail-episodes-title">选集</div>
+            <div class="sheet-desc" id="detail-episodes-desc"></div>
+          </div>
+          <button class="icon-btn" type="button" data-action="detail-episodes-close" aria-label="关闭">×</button>
+        </div>
+        <div class="sheet-body" id="detail-episodes-body"></div>
+      </div>`;
+    document.body.append(detailEpisodesDialog);
+    return detailEpisodesDialog;
+  }
+
+  function episodeMediaURL(path) {
+    const value = String(path || "");
+    if (!value) return "";
+    if (/^https?:\/\//i.test(value) || value.startsWith("/api/openlist/stream")) return value;
+    const normalized = normalizeKazumiFilePath(value);
+    return `/kazumi-files/${encodePathSegments(normalized)}`;
+  }
+
+  function generateEpisodeStill(url) {
+    return new Promise((resolve) => {
+      if (!url) {
+        resolve("");
+        return;
+      }
+      const video = document.createElement("video");
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = "auto";
+      video.style.position = "fixed";
+      video.style.left = "-9999px";
+      video.style.width = "1px";
+      video.style.height = "1px";
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        try { video.pause(); } catch (_) {}
+        video.removeAttribute("src");
+        try { video.load(); } catch (_) {}
+        video.remove();
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(""), 9000);
+      video.addEventListener("loadedmetadata", () => {
+        const duration = Number(video.duration) || 0;
+        const target = duration > 20 ? Math.min(15, Math.max(4, duration * 0.04)) : 0.1;
+        try { video.currentTime = Math.max(0.05, target); } catch (_) { finish(""); }
+      }, { once: true });
+      video.addEventListener("seeked", () => {
+        try {
+          const width = 480;
+          const sourceW = video.videoWidth || 16;
+          const sourceH = video.videoHeight || 9;
+          const height = Math.max(1, Math.round(width * sourceH / sourceW));
+          const canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          canvas.getContext("2d").drawImage(video, 0, 0, width, height);
+          clearTimeout(timer);
+          finish(canvas.toDataURL("image/jpeg", 0.72));
+        } catch (_) {
+          clearTimeout(timer);
+          finish("");
+        }
+      }, { once: true });
+      video.addEventListener("error", () => {
+        clearTimeout(timer);
+        finish("");
+      }, { once: true });
+      document.body.append(video);
+      video.src = url;
+      video.load();
+    });
+  }
+
+  function scheduleEpisodeStill(path, img) {
+    if (!img || !path) return;
+    if (episodeThumbCache.has(path)) {
+      const cached = episodeThumbCache.get(path);
+      if (cached) img.src = cached;
+      return;
+    }
+    let pending = episodeThumbPending.get(path);
+    if (!pending) {
+      pending = episodeThumbQueue.then(() => generateEpisodeStill(episodeMediaURL(path)));
+      episodeThumbQueue = pending.catch(() => "");
+      episodeThumbPending.set(path, pending);
+      pending.then((url) => {
+        episodeThumbCache.set(path, url || "");
+      }).finally(() => episodeThumbPending.delete(path));
+    }
+    pending.then((url) => {
+      if (url && img.isConnected) img.src = url;
+    }).catch(() => {});
+  }
+
+  // A 1x1 transparent GIF is used as the thumbnail of episodes that have not
+  // aired yet, so the tile shows its own background instead of the cover art.
+  const transparentStill = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+  function detailEpisodeContext() {
+    const data = (state.detail && state.detail.episodes) || { items: [], loading: false, loaded: false, error: "" };
+    const local = (state.detail && state.detail.local) || {};
+    const subject = (state.detail && state.detail.subject) || {};
+    const player = local.player || {};
+    const history = (state.detail && state.detail.history) || {};
+    const watched = new Map();
+    for (const item of history.items || []) {
+      const ep = Number(item.episode) || 0;
+      if (ep > 0 && !watched.has(ep)) watched.set(ep, item);
+    }
+    const apiMap = new Map();
+    for (const item of data.items || []) {
+      const ep = Number(item.episode || item.sort) || 0;
+      if (ep > 0 && !apiMap.has(ep)) apiMap.set(ep, item);
+    }
+    const localEpisodes = localPlayerEntries().map((value) => Number(value)).filter((value) => value > 0);
+    const knownNumbers = new Set([...localEpisodes, ...apiMap.keys()]);
+    // Always show the full scheduled episode count (全 N 话), even when the
+    // episode metadata has only been published up to the latest aired one.
+    // The player panel relies on the same numbers so it can render every episode
+    // before the source search finishes.
+    const subjectTotal = Math.floor(
+      detailEpisodeTotal(subject)
+      || Number(subject.total_episodes)
+      || Number(local.total_episodes)
+      || Number(local.eps)
+      || 0
+    );
+    const maxKnown = knownNumbers.size ? Math.max(...knownNumbers) : 0;
+    const total = Math.max(subjectTotal, maxKnown);
+    for (let ep = 1; ep <= total; ep += 1) knownNumbers.add(ep);
+    const episodes = Array.from(knownNumbers).filter((ep) => ep > 0).sort((a, b) => a - b);
+    const airDate = detailAirDate(subject);
+    const airedEpisodes = estimateAiredEpisodes(airDate, total);
+    return { data, local, player, watched, apiMap, localEpisodes, episodes, total, airDate, airedEpisodes, fallbackStill: detailCover() };
+  }
+
+  function detailEpisodeIsAired(info, episode, ctx) {
+    const rawDate = String((info && info.air_date) || "").trim();
+    const match = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(rawDate);
+    if (match) {
+      const airTime = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3])).getTime();
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      if (Number.isFinite(airTime)) return airTime <= today.getTime();
+    }
+    const aired = Number(ctx && ctx.airedEpisodes) || 0;
+    if (aired > 0) return Number(episode) <= aired;
+    return true;
+  }
+
+  // Player panels share the detail page's airing model, but only when the
+  // context belongs to the currently open subject. A null result means the
+  // episode's release state is unknown and should be treated as aired.
+  function playerAirContext(context) {
+    if (!state.detail) return null;
+    const detailSubjectId = Number(state.detail.subjectId) || 0;
+    const contextSubjectId = Number(context && context.subjectId) || 0;
+    if (!detailSubjectId || !contextSubjectId || detailSubjectId !== contextSubjectId) return null;
+    return detailEpisodeContext();
+  }
+
+  function playerEpisodeIsAired(airCtx, episode) {
+    if (!airCtx) return true;
+    const number = Number(episode) || 0;
+    const entry = airCtx.player[String(number)];
+    if (entry && entry.path) return true;
+    if (detailEpisodeIsAired(airCtx.apiMap.get(number) || {}, number, airCtx)) return true;
+    // A downloaded copy means the episode is usable even when its scheduled
+    // air date is still in the future (for example an early source release).
+    return downloadedWatchEpisodeSet().has(number);
+  }
+
+  function playerDownloadStatusLabel(info, aired) {
+    if (!aired) return "未更新";
+    if (!info) return "未下载";
+    if (info.downloaded) return "✓ 已下载";
+    if (info.running) {
+      if (Number(info.task && info.task.status) === 0) return "等待下载";
+      const percent = watchTaskPercent(info.task);
+      return percent > 0 ? `下载中 ${percent}%` : "下载中";
+    }
+    if (info.failed) return "下载失败";
+    if (info.queued) return "已加入下载";
+    return "未下载";
+  }
+
+  function detailEpisodeCardsHTML(episodes, ctx) {
+    return (episodes || []).map((ep) => {
+      const entry = ctx.player[String(ep)] || {};
+      const info = ctx.apiMap.get(ep) || {};
+      const path = entry.path || "";
+      const canStill = !!path && entry.kind !== "openlist" && !/^https?:\/\//i.test(path) && !path.startsWith("/api/openlist/stream");
+      const aired = !!path || detailEpisodeIsAired(info, ep, ctx);
+      const name = info.name_cn || info.name || "";
+      const watchedItem = ctx.watched.get(ep);
+      const label = formatEpisodeNumber(ep);
+      const isFinished = !!(watchedItem && watchedItem.finished);
+      const percent = watchedItem ? historyProgressPercent(watchedItem) : 0;
+      return `<button class="detail-episode-tile${path ? " is-local" : ""}${watchedItem ? " is-watched" : ""}${aired ? "" : " is-unaired"}" type="button" data-action="${path ? "detail-episode-play" : "detail-episode-online"}" data-episode="${esc(label)}" data-path="${esc(path)}" data-title="${esc(`${detailName()} EP${label}`)}">
+        <img class="detail-episode-still" src="${esc(aired ? ctx.fallbackStill : transparentStill)}" ${canStill ? `data-still-path="${esc(path)}"` : ""} alt="" onerror="this.style.display='none'" />
+        <span class="detail-episode-still-shade"></span>
+        ${path ? `<span class="detail-episode-cache">已缓存</span>` : ""}
+        ${isFinished ? `<span class="detail-episode-watched">已看完</span>` : ""}
+        <span class="detail-episode-body">
+          <span class="detail-episode-num">EP ${esc(label)}</span>
+          ${name ? `<span class="detail-episode-name">${esc(name)}</span>` : ""}
+        </span>
+        ${percent > 0 && !isFinished ? `<span class="detail-episode-progress"><i style="width:${percent}%"></i></span>` : ""}
+      </button>`;
+    }).join("");
+  }
+
+  function bindDetailEpisodeStills(root) {
+    (root || document).querySelectorAll(".detail-episode-still[data-still-path]").forEach((img) => {
+      scheduleEpisodeStill(img.dataset.stillPath || "", img);
+    });
+  }
+
+  // The inline grid always shows exactly two rows. The column count depends on
+  // the current width, so the page size is measured from the rendered grid and
+  // cached on the detail state.
+  function inlineEpisodePageSize() {
+    const cached = Math.max(0, Math.floor(Number(state.detail && state.detail.episodePageSize) || 0));
+    if (cached > 0) return cached;
+    return 8;
+  }
+
+  function inlineEpisodePageCount(total, pageSize) {
+    return Math.max(1, Math.ceil((Number(total) || 0) / Math.max(1, pageSize)));
+  }
+
+  function detailInlineEpisodesHTML() {
+    if (!state.detail) return "";
+    const ctx = detailEpisodeContext();
+    const total = ctx.episodes.length;
+    const pageSize = inlineEpisodePageSize();
+    const pageCount = inlineEpisodePageCount(total, pageSize);
+    const paginated = total > pageSize;
+    let page = Number(state.detail.episodePage) || 0;
+    if (!Number.isInteger(page) || page < 0 || page >= pageCount) page = 0;
+    state.detail.episodePage = page;
+    const shown = paginated ? ctx.episodes.slice(page * pageSize, (page + 1) * pageSize) : ctx.episodes;
+    // When every episode fits in the two visible rows there is no second page,
+    // so the pager is skipped entirely.
+    const pager = paginated && pageCount > 1 ? `<div class="detail-episode-pager">
+      <button class="circle-icon-btn detail-pager-arrow" type="button" data-action="detail-episodes-prev" ${page <= 0 ? "disabled" : ""} aria-label="上一页" title="上一页">‹</button>
+      <span>${page + 1} / ${pageCount}</span>
+      <button class="circle-icon-btn detail-pager-arrow" type="button" data-action="detail-episodes-next" ${page >= pageCount - 1 ? "disabled" : ""} aria-label="下一页" title="下一页">›</button>
+    </div>` : "";
+    const head = `<div class="detail-section-head"><h3 class="h-section">选集</h3><span class="spacer"></span><button class="circle-icon-btn detail-download-toggle" type="button" data-action="detail-download-picker" title="选择要下载的集数" aria-label="下载">${downloadIcon}</button>${pager}</div>`;
+    if (!total) {
+      if (ctx.data.loading || (!ctx.data.loaded && state.detail.subjectId)) {
+        return `${head}<div class="detail-episodes-status"><span class="spin" style="width:12px;height:12px"></span> 正在获取分集信息…</div>`;
+      }
+      return state.detail.subjectId ? `${head}<div class="muted small">分集信息暂时不可用</div>` : "";
+    }
+    return `${head}<div class="detail-episode-grid inline">${detailEpisodeCardsHTML(shown, ctx)}</div>`;
+  }
+
+  // Count the columns the grid actually lays out. Chrome/Safari resolve
+  // grid-template-columns to a pixel list; Firefox may keep the repeat() form,
+  // so fall back to the container width and the inline grid's minimum track.
+  function inlineEpisodeColumnCount(grid) {
+    const style = getComputedStyle(grid);
+    const raw = String(style.gridTemplateColumns || "").trim();
+    const fixedRepeat = raw.match(/^repeat\(\s*(\d+)\s*,/);
+    if (fixedRepeat) return Number(fixedRepeat[1]);
+    if (raw && raw !== "none" && !/repeat\(|minmax\(|auto/.test(raw)) {
+      const count = raw.split(/\s+/).filter(Boolean).length;
+      if (count > 0) return count;
+    }
+    const width = grid.clientWidth;
+    const gap = parseFloat(style.columnGap) || 10;
+    if (width > 0) return Math.max(1, Math.floor((width + gap) / (220 + gap)));
+    return 0;
+  }
+
+  // Measure the actual column count and keep two full rows per page. Called
+  // after the detail markup is in the document and on viewport resizes.
+  function syncInlineEpisodePageSize() {
+    if (!state.detail) return false;
+    const host = document.getElementById("detail-inline-episodes");
+    const grid = host && host.querySelector(".detail-episode-grid.inline");
+    if (!grid) return false;
+    const columns = inlineEpisodeColumnCount(grid);
+    if (!columns) return false;
+    const pageSize = Math.max(1, columns * 2);
+    if (Math.floor(Number(state.detail.episodePageSize) || 0) === pageSize) return false;
+    state.detail.episodePageSize = pageSize;
+    const ctx = detailEpisodeContext();
+    const pageCount = inlineEpisodePageCount(ctx.episodes.length, pageSize);
+    state.detail.episodePage = Math.max(0, Math.min(pageCount - 1, Number(state.detail.episodePage) || 0));
+    refreshInlineEpisodeSection();
+    return true;
+  }
+
+  let inlineEpisodeSyncFrame = 0;
+  function scheduleInlineEpisodeSync() {
+    if (inlineEpisodeSyncFrame) return;
+    inlineEpisodeSyncFrame = requestAnimationFrame(() => {
+      inlineEpisodeSyncFrame = 0;
+      syncInlineEpisodePageSize();
+    });
+  }
+
+  function changeInlineEpisodePage(delta) {
+    if (!state.detail) return;
+    const ctx = detailEpisodeContext();
+    const pageSize = inlineEpisodePageSize();
+    const pageCount = inlineEpisodePageCount(ctx.episodes.length, pageSize);
+    const current = Math.max(0, Math.min(pageCount - 1, Number(state.detail.episodePage) || 0));
+    const next = Math.max(0, Math.min(pageCount - 1, current + Number(delta || 0)));
+    if (next === current) return;
+    state.detail.episodePage = next;
+    refreshInlineEpisodeSection();
+  }
+
+  function refreshInlineEpisodeSection() {
+    const host = document.getElementById("detail-inline-episodes");
+    if (!host) return;
+    host.innerHTML = detailInlineEpisodesHTML();
+    bindDetailEpisodeStills(host);
+  }
+
+  function renderDetailEpisodes() {
+    const dialog = ensureDetailEpisodesDialog();
+    const body = dialog.querySelector("#detail-episodes-body");
+    const desc = dialog.querySelector("#detail-episodes-desc");
+    if (!state.detail || !body) return;
+    const ctx = detailEpisodeContext();
+    if (desc) {
+      const localCount = ctx.localEpisodes.length;
+      desc.textContent = ctx.episodes.length
+        ? `共 ${ctx.episodes.length} 集${localCount ? ` · 本地已缓存 ${localCount} 集` : ""}`
+        : "暂无可播放的分集";
+    }
+    const status = ctx.data.loading
+      ? `<div class="detail-episodes-status"><span class="spin" style="width:12px;height:12px"></span> 正在获取分集信息…</div>`
+      : ctx.data.error
+        ? `<div class="detail-episodes-status warn">分集信息暂时不可用：${esc(ctx.data.error)}</div>`
+        : "";
+    if (!ctx.episodes.length) {
+      body.innerHTML = `${status}${ctx.data.loading ? "" : `<div class="empty" style="padding:18px 8px">暂无可播放的分集</div>`}`;
+      return;
+    }
+    body.innerHTML = `${status}<div class="detail-episode-grid">${detailEpisodeCardsHTML(ctx.episodes, ctx)}</div>`;
+    bindDetailEpisodeStills(body);
+  }
+
+  async function loadDetailEpisodes() {
+    if (!state.detail) return;
+    const detailRef = state.detail;
+    const subjectId = Number(detailRef.subjectId || 0);
+    const data = detailRef.episodes || (detailRef.episodes = { items: [], loading: false, loaded: false, error: "" });
+    if (data.loading || data.loaded || !subjectId) return;
+    data.loading = true;
+    data.error = "";
+    refreshInlineEpisodeSection();
+    if (detailEpisodesDialog && detailEpisodesDialog.open) renderDetailEpisodes();
+    try {
+      const payload = await api(`/api/kazumi/subject/${subjectId}/episodes`, { timeout: 20000 });
+      if (state.detail !== detailRef) return;
+      data.items = Array.isArray(payload.items) ? payload.items : [];
+    } catch (err) {
+      if (state.detail !== detailRef) return;
+      data.error = err.message || String(err);
+    } finally {
+      if (state.detail === detailRef) {
+        data.loading = false;
+        data.loaded = true;
+        refreshInlineEpisodeSection();
+        if (detailEpisodesDialog && detailEpisodesDialog.open) renderDetailEpisodes();
+      }
+    }
+  }
+
+  async function openDetailEpisodesDialog() {
+    if (!state.detail) return;
+    const dialog = ensureDetailEpisodesDialog();
+    openDialog(dialog);
+    renderDetailEpisodes();
+    await loadDetailEpisodes();
+    if (state.detail && detailEpisodesDialog && detailEpisodesDialog.open) renderDetailEpisodes();
+  }
+
   // A cached episode is played straight away instead of asking the viewer to
   // pick one. Resume the newest cached history entry when it still points to a
   // local file, otherwise start from the lowest available episode (episode 1
@@ -7248,7 +8222,7 @@
       name: title,
       tab: "overview",
       sections: {},
-      history: { items: [], loading: false, error: "" },
+      history: { items: [], loading: false, loaded: false, error: "" },
       collectionType: item.bangumi_name ? Number(item.collection_type || 3) : 0,
       collectionLoaded: false,
       navItems: [],
@@ -7268,7 +8242,12 @@
         state.detail.subjectId = subjectId;
         state.detail.subject = subjectPayload.subject || null;
         if (state.playerContext && state.playerContext.kind === "local") {
-          state.playerContext.total = Math.floor(Number(state.detail.subject && state.detail.subject.eps) || 0);
+          state.playerContext.total = Math.max(
+            detailEpisodeTotal(state.detail.subject),
+            Number(state.detail.subject && state.detail.subject.total_episodes) || 0,
+            Number(item.total_episodes) || 0,
+            Number(item.eps) || 0
+          );
           refreshPlayerEpisodePanel();
         }
       }).catch(() => {});
@@ -7307,17 +8286,179 @@
     openDialog(modal);
   }
 
+  function playLocalEpisodeNumber(episodeNumber, name, options = {}) {
+    const context = detailPlayerContext();
+    const target = Math.floor(Number(episodeNumber) || 0);
+    const entry = (context.episodes || []).find((item) => Math.floor(Number(item.number) || 0) === target);
+    if (!entry) return false;
+    context.current = entry.episode;
+    context.currentPath = entry.path;
+    context.episode = Number(entry.number) || target;
+    // "开始观看" tries the cached local file first, but the player should
+    // still automatically test online sources if the browser cannot play it.
+    if (options.autoFallback) {
+      context.localAutoFallback = true;
+      context.autoEpisode = Number(entry.number) || target;
+    }
+    const title = `${context.name || name || ""} EP${entry.episode}`;
+    openPlayer(entry.path, title, false, context);
+    return true;
+  }
+
+  // Decide where "开始观看" should begin: resume the newest recorded episode,
+  // or start from episode 1 when there is no watch history yet.
+  async function detailStartEpisode() {
+    const detail = state.detail || {};
+    const local = detail.local || {};
+    const subject = detail.subject || {};
+    const latestEpisode = (items) => {
+      const latest = (Array.isArray(items) ? items : []).find((item) => Number(item.episode) > 0);
+      return latest ? Math.max(1, Math.floor(Number(latest.episode) || 0)) : 1;
+    };
+    const history = detail.history || {};
+    if (history.loaded) return latestEpisode(history.items);
+    const name = String(local.bangumi_name || local.name || detail.name || subject.name_cn || subject.name || "").trim();
+    const subjectId = Number(detail.subjectId || local.subject_id || 0);
+    if (!name && !subjectId) return latestEpisode(history.items);
+    try {
+      const query = new URLSearchParams();
+      if (subjectId > 0) query.set("subject_id", String(subjectId));
+      if (name) query.set("name", name);
+      const payload = await api(`/api/history/show?${query.toString()}`, { timeout: 8000 });
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      if (state.detail === detail) {
+        detail.history = { items, loading: false, loaded: true, error: "" };
+      }
+      return latestEpisode(items);
+    } catch (_) {
+      return latestEpisode(history.items);
+    }
+  }
+
+  function nearestLocalEpisode(episodeNumber) {
+    const episodes = localPlayerEntries();
+    if (!episodes.length) return 0;
+    const wanted = Math.floor(Number(episodeNumber) || 0);
+    return Number(episodes.find((episode) => Number(episode) === wanted) || episodes[0]) || 0;
+  }
+
+  // Warm the backend cache for one episode's comments. The pre-play page and
+  // the player's 评论 tab then read the cached payload instead of waiting for
+  // Bangumi. Failures stay silent and may be retried later.
+  function prefetchEpisodeComments(subjectId, episode) {
+    const sid = Math.floor(Number(subjectId) || 0);
+    const ep = Math.max(1, Math.floor(Number(episode) || 1));
+    if (!sid) return Promise.resolve();
+    const key = `${sid}:${ep}`;
+    if (prefetchedEpisodeComments.has(key)) return Promise.resolve();
+    prefetchedEpisodeComments.add(key);
+    return api(`/api/kazumi/subject/${sid}/episode-comments?episode=${ep}`, { timeout: 20000 }).catch(() => {
+      prefetchedEpisodeComments.delete(key);
+    });
+  }
+
+  // Warm the source search for the current detail page. It only runs for
+  // series without local episodes, where 开始观看 is going to need the online
+  // sources anyway, and the result is reused by the pre-play page through the
+  // backend cache.
+  function prefetchDetailWatchSources() {
+    if (!state.detail || !state.token) return;
+    const name = String(detailName() || "").trim();
+    if (!name || name === "番剧详情") return;
+    if (localPlayerEntries().length) return;
+    if (detailWatchSourcesKey === name) return;
+    detailWatchSourcesKey = name;
+    api("/api/admin/kazumi/sources", {
+      method: "POST",
+      body: { keyword: name },
+      admin: true,
+      timeout: 45000,
+    }).then((payload) => {
+      const sources = Array.isArray(payload && payload.sources) ? payload.sources : [];
+      if (!sources.length) return;
+      detailWatchSourceCache = { name, sources, at: Date.now() };
+      // Warm chapters for the most likely sources so the pre-play page's
+      // automatic route selection does not start from a cold network request.
+      const usable = sources.filter((item) => item && item.source && !item.error).slice(0, 4);
+      usable.forEach((item) => {
+        const chapterKey = `${item.rule}|${item.source}`;
+        api("/api/admin/kazumi/chapters", {
+          method: "POST",
+          body: { rule: item.rule, source: item.source },
+          admin: true,
+          timeout: 45000,
+        }).then((payload) => {
+          const roads = Array.isArray(payload && payload.roads) ? payload.roads : [];
+          if (roads.length) detailWatchChapterCache.set(chapterKey, roads);
+        }).catch(() => {});
+      });
+    }).catch(() => {
+      if (detailWatchSourcesKey === name) detailWatchSourcesKey = "";
+    });
+  }
+
+  function cachedWatchSourcesFor(name) {
+    const key = String(name || "").trim();
+    if (!key || !detailWatchSourceCache.sources.length) return [];
+    // The cached title is the exact keyword the pre-play page searches with.
+    if (detailWatchSourceCache.name !== key) return [];
+    if (Date.now() - Number(detailWatchSourceCache.at || 0) > 10 * 60 * 1000) return [];
+    return detailWatchSourceCache.sources;
+  }
+
   async function startWatching(name) {
-    if (!localPlayerEntries().length) {
-      try { await loadOpenListEpisodesForDetail(); } catch (_) {}
+    const detail = state.detail;
+    if (!detail) return;
+    const watchName = String(name || detailName() || "").trim();
+    const pendingContext = detailPlayerContext();
+    // Jump straight to the player view; the source lookup keeps running behind
+    // the loading state instead of blocking the click on a search/loading modal.
+    openPlayerPending(watchName, pendingContext);
+    const stillPending = () => state.detail === detail && state.playerPending;
+    // Kick off the online source search in parallel with the history/OpenList
+    // lookups. The pre-play page already showed the local information; this
+    // removes the source search from the critical path as much as possible.
+    const hasLocal = localPlayerEntries().length > 0;
+    const sourcesReady = hasLocal ? null : searchWatchSources(watchName, { silent: true }).catch(() => false);
+    try {
+      if (!hasLocal) {
+        try { await loadOpenListEpisodesForDetail(); } catch (_) {}
+      }
+      if (!stillPending()) return;
+      const targetEpisode = await detailStartEpisode();
+      if (!stillPending()) return;
+      const wanted = targetEpisode > 0 ? targetEpisode : 1;
+      const subjectId = Number(state.detail && state.detail.subjectId) || 0;
+      if (subjectId) prefetchEpisodeComments(subjectId, wanted);
+      // Local files always win: play the requested episode directly when it is
+      // already cached, without opening any source picker. If the browser cannot
+      // play the local format, the player will test online sources next.
+      if (playLocalEpisodeNumber(wanted, watchName, { autoFallback: true })) return;
+      // Nothing local for this episode: search every installed rule, test the
+      // best matching sources and start playback automatically.
+      if (await startWatchingAuto(watchName, wanted, { loading: false, isCancelled: () => !stillPending(), sourcesReady })) return;
+      if (!stillPending()) return;
+      const fallback = nearestLocalEpisode(wanted);
+      if (fallback > 0 && playLocalEpisodeNumber(fallback, watchName)) {
+        toast("在线来源暂时不可用，已播放本地缓存", "warn", 4200);
+        return;
+      }
+      if (stillPending()) {
+        openPlayerPending(watchName, pendingContext, {
+          error: "已安装规则没有找到可自动播放的来源。可以手动选择一个来源，或稍后重试。",
+          manualName: watchName,
+        });
+      }
+    } catch (err) {
+      if (stillPending()) {
+        openPlayerPending(watchName, pendingContext, {
+          error: err.message || String(err),
+          manualName: watchName,
+        });
+        return;
+      }
+      throw err;
     }
-    if (localPlayerEntries().length) {
-      const detail = state.detail;
-      if (await playLocalWatchDefault(name)) return;
-      if (state.detail === detail) renderLocalWatch();
-      return;
-    }
-    await startWatchingOnline(name);
   }
 
   function updatePlayerHeart(target, type) {
@@ -7466,8 +8607,8 @@
     document.body.append(watchDialog);
     watchBody = watchDialog.querySelector("#watch-body");
     watchDialog.addEventListener("close", () => {
-      const playingOnline = modal.open && state.playerContext && state.playerContext.kind === "online";
-      if (!playingOnline) stopWatchDownloadPolling();
+      const playerOpen = !!(modal.open && state.playerContext);
+      if (!playerOpen) stopWatchDownloadPolling();
     });
     return watchDialog;
   }
@@ -7482,7 +8623,7 @@
     if (watchDialog && watchDialog.open) closeDialog(watchDialog);
   }
 
-  async function startWatchingOnline(name) {
+  function buildWatchState(name) {
     const detailSubject = (state.detail && state.detail.subject) || {};
     const detailLocal = (state.detail && state.detail.local) || {};
     const subjectId = Number(state.detail && state.detail.subjectId) || Number(detailLocal.subject_id) || 0;
@@ -7500,28 +8641,44 @@
       queuedEpisodes: new Set(),
       downloadTasks: [],
       taskIds: {},
+      auto: false,
+      autoTried: new Set(),
     };
-    openWatchDialog();
-    renderWatch();
+    return state.watch;
+  }
+
+  // Search every installed Kazumi rule in parallel. The regular "播放来源"
+  // popup and the automatic start/download flows share this so their source
+  // lists stay identical. Silent mode performs the search without opening or
+  // re-rendering the popup.
+  async function searchWatchSources(name, options = {}) {
+    const silent = !!options.silent;
+    const watch = buildWatchState(name);
+    if (silent) closeWatchDialog();
+    else {
+      openWatchDialog();
+      renderWatch();
+    }
     let rules = [];
     try {
       const payload = await api("/api/admin/kazumi/rules", { admin: true });
       rules = (payload.rules || []).map((item) => item.name || item).filter(Boolean);
     } catch (err) {
-      state.watch.error = err.message || String(err);
-      state.watch.loading = false;
-      renderWatch();
-      showNotice("搜索失败", state.watch.error, "bad");
-      return;
+      watch.error = err.message || String(err);
+      watch.loading = false;
+      if (!silent) renderWatch();
+      return false;
     }
     if (!rules.length) {
-      state.watch.loading = false;
-      renderWatch();
-      showNotice("未找到播放源", "还没有安装播放规则。可先在「设置 → Kazumi 文件」安装规则后重试。", "bad");
-      return;
+      watch.loading = false;
+      if (!silent) {
+        renderWatch();
+        showNotice("未找到播放源", "还没有安装播放规则。可先在「设置 → Kazumi 文件」安装规则后重试。", "bad");
+      }
+      return false;
     }
-    state.watch.progress = { total: rules.length, done: 0 };
-    renderWatch();
+    watch.progress = { total: rules.length, done: 0 };
+    if (!silent) renderWatch();
     const keyword = String(name || "").trim();
     const normalizedKeyword = normalizeWatchName(keyword);
     const limit = 4;
@@ -7534,13 +8691,13 @@
           const result = await api("/api/admin/kazumi/search", { method: "POST", body: { rule, keyword }, admin: true });
           const items = Array.isArray(result.results) ? result.results : [];
           if (!items.length) {
-            state.watch.sources.push({ rule, name: "", source: "", has_match: false, error: "无结果" });
+            watch.sources.push({ rule, name: "", source: "", has_match: false, error: "无结果" });
           } else {
             // Kazumi shows one entry per rule. Prefer the first result whose
             // title matches the requested bangumi, otherwise keep the first.
             const best = items.find((item) => watchNameMatches(normalizedKeyword, item.name || "")) || items[0];
             const sourceName = best.name || "";
-            state.watch.sources.push({
+            watch.sources.push({
               rule,
               name: sourceName,
               source: best.src || "",
@@ -7548,20 +8705,480 @@
             });
           }
         } catch (err) {
-          state.watch.sources.push({ rule, name: "", source: "", error: err.message || String(err), has_match: false });
+          watch.sources.push({ rule, name: "", source: "", error: err.message || String(err), has_match: false });
         } finally {
-          state.watch.progress.done += 1;
-          state.watch.sources.sort((a, b) => Number(b.has_match) - Number(a.has_match) || String(a.rule).localeCompare(String(b.rule)) || String(a.name || "").localeCompare(String(b.name || "")));
-          if (!state.watch.selected) renderWatch();
+          watch.progress.done += 1;
+          watch.sources.sort((a, b) => Number(b.has_match) - Number(a.has_match) || String(a.rule).localeCompare(String(b.rule)) || String(a.name || "").localeCompare(String(b.name || "")));
+          if (!silent && !watch.selected) renderWatch();
         }
       }
     });
     await Promise.allSettled(workers);
-    state.watch.loading = false;
-    if (!state.watch.selected) renderWatch();
+    watch.loading = false;
+    if (!silent) renderWatch();
+    return true;
+  }
+
+  async function startWatchingOnline(name) {
+    const ok = await searchWatchSources(name, {});
+    if (!ok) {
+      if (state.watch && state.watch.error) showNotice("搜索失败", state.watch.error, "bad");
+      else showNotice("未找到播放源", "还没有安装播放规则。可先在「设置 → Kazumi 文件」安装规则后重试。", "bad");
+      return;
+    }
     if (!state.watch.sources.some((item) => item.source && !item.error)) {
       showNotice("未找到播放源", "已安装规则没有找到可用来源。可以尝试弹窗中的别名，或先在「设置 → Kazumi 文件」安装更多规则。", "bad");
     }
+  }
+
+  function bestWatchRoadIndex(roads) {
+    const list = Array.isArray(roads) ? roads : [];
+    if (!list.length) return 0;
+    return list.reduce((best, road, index) => ((road.urls || []).length > (list[best].urls || []).length ? index : best), 0);
+  }
+
+  function watchEpisodeIndexForNumber(road, episodeNumber) {
+    const urls = (road && road.urls) || [];
+    const wanted = Math.floor(Number(episodeNumber) || 0);
+    if (wanted > 0) {
+      const found = urls.findIndex((_, index) => Math.floor(Number(watchEpisodeNumber(road, index)) || 0) === wanted);
+      // Do not silently fall back to episode 1: a source that does not list
+      // the resume episode must be skipped by the automatic selector.
+      return found;
+    }
+    return 0;
+  }
+
+  // Pick the longest road that actually contains the requested episode.
+  // Returns -1 when none does, so the caller can try the next source.
+  function watchRoadIndexForEpisode(roads, episodeNumber) {
+    const list = Array.isArray(roads) ? roads : [];
+    const wanted = Math.floor(Number(episodeNumber) || 0);
+    if (wanted <= 0) return bestWatchRoadIndex(list);
+    let best = -1;
+    list.forEach((road, index) => {
+      if (watchEpisodeIndexForNumber(road, wanted) < 0) return;
+      if (best < 0 || (road.urls || []).length > (list[best].urls || []).length) best = index;
+    });
+    return best;
+  }
+
+  function watchEpisodeLabelForIndex(road, episodeIndex) {
+    const rawName = ((road && road.names) || [])[episodeIndex] || "";
+    return /第\s*\d+/.test(rawName) ? rawName : `第 ${formatEpisodeNumber(episodeIndex + 1)} 集`;
+  }
+
+  async function resolveWatchSourceEpisode(source, road, episodeIndex) {
+    const sourceURL = ((road && road.urls) || [])[episodeIndex];
+    if (!source || !sourceURL) return null;
+    const payload = await api("/api/admin/kazumi/resolve", {
+      method: "POST",
+      body: { rule: source.rule, source: sourceURL },
+      admin: true,
+    });
+    if (!payload || !payload.url) return null;
+    return { url: payload.url, media: !!payload.media, episodeLabel: watchEpisodeLabelForIndex(road, episodeIndex) };
+  }
+
+  function sortedUsableWatchSources() {
+    return ((state.watch && state.watch.sources) || [])
+      .map((item, index) => ({ item, index }))
+      .filter(({ item }) => item && item.source && !item.error)
+      .sort((a, b) => Number(b.item.has_match) - Number(a.item.has_match) || Number(a.index) - Number(b.index));
+  }
+
+  // Automatically pick the first source that can actually be resolved. This
+  // is what "开始观看" uses instead of asking the viewer to choose a source.
+  async function autoSelectWatchSource(episodeNumber, options = {}) {
+    const sources = sortedUsableWatchSources();
+    if (!sources.length) return null;
+
+    const probeRoads = async ({ item, index }) => {
+      const payload = await api("/api/admin/kazumi/chapters", {
+        method: "POST",
+        body: { rule: item.rule, source: item.source },
+        admin: true,
+      });
+      const roads = payload.roads || [];
+      if (!roads.length) return null;
+      const roadIndex = watchRoadIndexForEpisode(roads, episodeNumber);
+      if (roadIndex < 0) return null;
+      const road = roads[roadIndex];
+      const episodeIndex = watchEpisodeIndexForNumber(road, episodeNumber);
+      if (episodeIndex < 0) return null;
+      return { source: item, index, roads, roadIndex, episodeIndex };
+    };
+
+    // Downloads only need the episode list; resolve the stream when the
+    // download actually starts.
+    if (options.download) {
+      for (const source of sources) {
+        try {
+          const pick = await probeRoads(source);
+          if (!pick) continue;
+          state.watch.selected = pick.source;
+          state.watch.roads = pick.roads;
+          state.watch.showAllRoads = false;
+          state.watch.auto = false;
+          state.watch.autoTried = new Set([pick.index]);
+          return pick;
+        } catch (_) {}
+      }
+      return null;
+    }
+
+    let settled = false;
+    let shownRoads = false;
+    let embedPick = null;
+    let finalize;
+    const finalPromise = new Promise((resolve) => { finalize = resolve; });
+    const done = (pick) => {
+      if (settled) return false;
+      settled = true;
+      finalize(pick || null);
+      return true;
+    };
+    // Never let one slow rule (some sites take 30s to time out) block the
+    // whole pre-play page. Direct media wins; otherwise the first embeddable
+    // player page is used after a short grace period.
+    const overall = setTimeout(() => done(embedPick), 20000);
+
+    const probe = async (source) => {
+      if (settled) return;
+      try {
+        const pick = await probeRoads(source);
+        if (settled || !pick) return;
+        // Publish the episode buttons as soon as the first source returns its
+        // roads; resolving the stream URL can keep running in the background.
+        if (!shownRoads) {
+          shownRoads = true;
+          state.watch.selected = pick.source;
+          state.watch.roads = pick.roads;
+          state.watch.showAllRoads = false;
+          state.watch.auto = true;
+          state.watch.autoTried = new Set([pick.index]);
+          if (options.onRoads) {
+            try { options.onRoads(pick); } catch (_) {}
+          }
+        }
+        const road = pick.roads[pick.roadIndex] || {};
+        const resolved = await resolveWatchSourceEpisode(pick.source, road, pick.episodeIndex);
+        if (settled || !resolved) return;
+        if (resolved.media) {
+          if (done({ ...pick, resolved })) clearTimeout(overall);
+        } else if (!embedPick) {
+          // A bare player page is a usable web-embed fallback, but give the
+          // other sources a moment to produce a direct stream first.
+          embedPick = { ...pick, resolved };
+          setTimeout(() => done(embedPick), 3000);
+        }
+      } catch (_) {}
+    };
+
+    const limit = Math.min(4, sources.length);
+    let cursor = 0;
+    const workers = Array.from({ length: limit }, () => (async () => {
+      while (!settled) {
+        const index = cursor++;
+        if (index >= sources.length) return;
+        await probe(sources[index]);
+      }
+    })());
+    Promise.allSettled(workers).then(() => done(embedPick));
+
+    const picked = await finalPromise;
+    clearTimeout(overall);
+    return picked;
+  }
+
+  async function startWatchingAuto(name, episodeNumber, options = {}) {
+    const target = Math.max(0, Math.floor(Number(episodeNumber) || 0)) || 1;
+    const useLoading = options.loading !== false;
+    if (useLoading) showLoading("正在自动搜索播放来源…");
+    let picked = null;
+    try {
+      // The caller may have started the search as soon as the pre-play page
+      // opened; reuse it instead of searching every rule twice.
+      const ready = options.sourcesReady
+        ? await options.sourcesReady
+        : await searchWatchSources(name, { silent: true });
+      if (!ready) return false;
+      picked = await autoSelectWatchSource(target, {
+        // Paint the source's episode buttons immediately, before the stream
+        // URL is resolved. This mirrors Kazumi's source -> episode flow.
+        onRoads: ({ source, roadIndex, episodeIndex, roads }) => {
+          if (typeof options.isCancelled === "function" && options.isCancelled()) return;
+          const road = roads[roadIndex] || {};
+          const label = watchEpisodeLabelForIndex(road, episodeIndex);
+          const title = state.watch.name ? `${state.watch.name} · ${label}` : label;
+          const context = onlinePlayerContext(roadIndex, episodeIndex, watchEpisodeNumber(road, episodeIndex));
+          context.auto = true;
+          context.pending = true;
+          openPlayerPending(title, context, { message: "正在解析视频地址…" });
+        },
+      });
+    } finally {
+      if (useLoading) hideLoading();
+    }
+    if (!picked || !picked.resolved) return false;
+    if (typeof options.isCancelled === "function" && options.isCancelled()) return false;
+    state.watch.selected = picked.source;
+    state.watch.roads = picked.roads;
+    state.watch.showAllRoads = false;
+    state.watch.auto = true;
+    state.watch.autoTried = new Set([picked.index]);
+    const road = picked.roads[picked.roadIndex];
+    const title = state.watch.name ? `${state.watch.name} · ${picked.resolved.episodeLabel}` : picked.resolved.episodeLabel;
+    const context = onlinePlayerContext(picked.roadIndex, picked.episodeIndex, watchEpisodeNumber(road, picked.episodeIndex));
+    context.auto = true;
+    context.embed = !picked.resolved.media;
+    openPlayer(picked.resolved.url, title, true, context);
+    toast(`已自动选择来源：${picked.source.rule}`, "good", 3200);
+    return true;
+  }
+
+  // When the browser fails to play the auto-selected source, quietly test the
+  // next matching source for the same episode instead of showing a dead player.
+  async function autoPlayNextSource(context) {
+    if (!context || context.kind !== "online" || !state.watch) return false;
+    const tried = state.watch.autoTried instanceof Set ? state.watch.autoTried : (state.watch.autoTried = new Set());
+    tried.add(Math.max(0, Number(context.sourceIndex) || 0));
+    const targetEpisode = Math.max(0, Number(context.episode) || 0);
+    let embedPick = null;
+    for (const { item, index } of sortedUsableWatchSources()) {
+      if (tried.has(index)) continue;
+      tried.add(index);
+      try {
+        const payload = await api("/api/admin/kazumi/chapters", {
+          method: "POST",
+          body: { rule: item.rule, source: item.source },
+          admin: true,
+        });
+        const roads = payload.roads || [];
+        if (!roads.length) continue;
+        const roadIndex = watchRoadIndexForEpisode(roads, targetEpisode);
+        if (roadIndex < 0) continue;
+        const road = roads[roadIndex];
+        const episodeIndex = watchEpisodeIndexForNumber(road, targetEpisode);
+        if (episodeIndex < 0) continue;
+        const resolved = await resolveWatchSourceEpisode(item, road, episodeIndex);
+        if (!resolved) continue;
+        const candidate = { item, index, roadIndex, episodeIndex, resolved, roads, road };
+        if (!resolved.media) {
+          if (!embedPick) embedPick = candidate;
+          continue;
+        }
+        playAutoPickedSource(candidate);
+        return true;
+      } catch (_) {}
+    }
+    if (embedPick) {
+      playAutoPickedSource(embedPick);
+      return true;
+    }
+    return false;
+  }
+
+  function playAutoPickedSource(pick) {
+    const { item, roadIndex, episodeIndex, resolved, roads, road } = pick;
+    state.watch.selected = item;
+    state.watch.roads = roads;
+    state.watch.showAllRoads = false;
+    state.watch.auto = true;
+    const title = state.watch.name ? `${state.watch.name} · ${resolved.episodeLabel}` : resolved.episodeLabel;
+    const nextContext = onlinePlayerContext(roadIndex, episodeIndex, watchEpisodeNumber(road, episodeIndex));
+    nextContext.auto = true;
+    nextContext.embed = !resolved.media;
+    openPlayer(resolved.url, title, true, nextContext);
+    toast(`已自动切换到可用来源：${item.rule}`, "good", 3600);
+  }
+
+  // The detail page's download icon lists every known episode without loading
+  // any playback source. Sources are only searched when the viewer confirms
+  // which episodes to download.
+  function detailDownloadEntries() {
+    const ctx = detailEpisodeContext();
+    const subject = (state.detail && state.detail.subject) || {};
+    const local = (state.detail && state.detail.local) || {};
+    const numbers = new Set();
+    (ctx.episodes || []).forEach((value) => {
+      const episode = Math.floor(Number(value) || 0);
+      if (episode > 0) numbers.add(episode);
+    });
+    const items = ctx.data.items || [];
+    const hasItems = items.some((item) => Number(item.episode || item.sort) > 0);
+    if (!hasItems) {
+      const total = Math.floor(Number(
+        (Number(subject.eps) > 0 ? subject.eps : 0)
+        || Number(subject.total_episodes)
+        || Number(local.total_episodes)
+        || Number(local.eps)
+        || 0
+      ));
+      for (let episode = 1; episode <= total; episode += 1) numbers.add(episode);
+    }
+    return [...numbers].sort((a, b) => a - b).map((episode) => {
+      const info = ctx.apiMap.get(episode) || {};
+      return { episode, name: String(info.name_cn || info.name || "").trim() };
+    });
+  }
+
+  function ensureDetailDownloadDialog() {
+    if (detailDownloadDialog) return detailDownloadDialog;
+    const dialog = document.createElement("dialog");
+    dialog.className = "dialog detail-download-dialog";
+    dialog.innerHTML = `
+      <div class="dialog-card detail-download-card">
+        <button class="modal-close" type="button" data-action="detail-download-close" aria-label="关闭">×</button>
+        <h2>选择下载集数</h2>
+        <p class="muted small" id="detail-download-desc"></p>
+        <div class="download-picker-tools">
+          <label><input type="checkbox" id="detail-download-all" /> 全选</label>
+          <span class="muted small" id="detail-download-count"></span>
+        </div>
+        <div class="ep-list" id="detail-download-list"></div>
+        <div class="dialog-actions">
+          <button class="btn ghost" type="button" data-action="detail-download-close">取消</button>
+          <button class="btn primary" type="button" data-action="detail-download-confirm">下载所选</button>
+        </div>
+      </div>`;
+    document.body.append(dialog);
+    detailDownloadDialog = dialog;
+    return dialog;
+  }
+
+  function updateDetailDownloadCount() {
+    const dialog = detailDownloadDialog;
+    if (!dialog) return;
+    const checks = $$(".detail-dl-check", dialog);
+    const usable = checks.filter((box) => !box.disabled);
+    const checked = usable.filter((box) => box.checked);
+    const count = dialog.querySelector("#detail-download-count");
+    if (count) count.textContent = `已选 ${checked.length} / ${usable.length} 集`;
+    const all = dialog.querySelector("#detail-download-all");
+    if (all) {
+      all.checked = usable.length > 0 && checked.length === usable.length;
+      all.indeterminate = checked.length > 0 && checked.length < usable.length;
+      all.disabled = usable.length === 0;
+    }
+  }
+
+  function renderDetailDownloadDialog() {
+    const dialog = ensureDetailDownloadDialog();
+    const entries = detailDownloadEntries();
+    const downloaded = downloadedWatchEpisodeSet();
+    const queued = watchQueuedEpisodeSet();
+    const selected = state.detailDownload.selected instanceof Set
+      ? state.detailDownload.selected
+      : (state.detailDownload.selected = new Set());
+    for (const episode of [...selected]) {
+      if (!entries.some((entry) => entry.episode === episode)) selected.delete(episode);
+    }
+    const desc = dialog.querySelector("#detail-download-desc");
+    if (desc) {
+      desc.textContent = entries.length
+        ? `共 ${entries.length} 集 · 勾选后点击「下载所选」，届时才会自动选择可用来源。`
+        : "暂无可下载的分集";
+    }
+    const list = dialog.querySelector("#detail-download-list");
+    if (!list) return;
+    list.innerHTML = entries.length ? entries.map(({ episode, name }) => {
+      const done = downloaded.has(episode);
+      const inQueue = !done && queued.has(episode);
+      const disabled = done || inQueue;
+      const checked = !disabled && selected.has(episode);
+      const statusText = done ? "✓ 已下载" : inQueue ? "已加入下载" : "未下载";
+      const statusClass = done ? "badge downloaded-badge" : "badge muted";
+      return `<label class="dl-pick-row${done ? " is-downloaded" : ""}${inQueue ? " is-queued" : ""}">
+        <input type="checkbox" class="detail-dl-check" data-episode="${episode}" ${disabled ? "disabled" : ""} ${checked ? "checked" : ""} />
+        <span class="grow detail-dl-label"><span class="detail-dl-ep">EP ${formatEpisodeNumber(episode)}</span>${name ? ` · <span class="detail-dl-name">${esc(name)}</span>` : ""}</span>
+        <span class="${statusClass} dl-pick-status">${esc(statusText)}</span>
+      </label>`;
+    }).join("") : emptyState("◌", "暂无可下载的分集");
+    $$(".detail-dl-check", dialog).forEach((box) => {
+      box.onchange = () => {
+        const episode = Number(box.dataset.episode) || 0;
+        if (box.checked) selected.add(episode);
+        else selected.delete(episode);
+        updateDetailDownloadCount();
+      };
+    });
+    const all = dialog.querySelector("#detail-download-all");
+    if (all) {
+      all.onchange = () => {
+        $$(".detail-dl-check", dialog).forEach((box) => {
+          if (box.disabled) return;
+          box.checked = all.checked;
+          const episode = Number(box.dataset.episode) || 0;
+          if (box.checked) selected.add(episode);
+          else selected.delete(episode);
+        });
+        updateDetailDownloadCount();
+      };
+    }
+    updateDetailDownloadCount();
+  }
+
+  function openDetailDownloadDialog() {
+    if (!state.detail) return;
+    state.detailDownload = { selected: new Set() };
+    ensureDetailDownloadDialog();
+    renderDetailDownloadDialog();
+    openDialog(detailDownloadDialog);
+    const detail = state.detail;
+    // Episode metadata comes from Bangumi; no playback source is touched here.
+    loadDetailEpisodes().then(() => {
+      if (state.detail === detail && detailDownloadDialog && detailDownloadDialog.open) renderDetailDownloadDialog();
+    }).catch(() => {});
+    startWatchDownloadPolling();
+  }
+
+  function closeDetailDownloadDialog() {
+    if (detailDownloadDialog && detailDownloadDialog.open) closeDialog(detailDownloadDialog);
+  }
+
+  async function confirmDetailDownloadDialog() {
+    const selected = [...(state.detailDownload.selected || [])]
+      .map((value) => Math.floor(Number(value) || 0))
+      .filter((episode) => episode > 0)
+      .sort((a, b) => a - b);
+    if (!selected.length) {
+      toast("请先选择要下载的集数", "warn");
+      return;
+    }
+    const name = state.detail ? detailName() : "";
+    if (!name || name === "番剧详情") {
+      toast("缺少番剧名称，无法搜索下载来源", "warn");
+      return;
+    }
+    showLoading("正在自动选择下载来源…");
+    let picked = null;
+    try {
+      if (await searchWatchSources(name, { silent: true })) {
+        picked = await autoSelectWatchSource(0, { download: true });
+      }
+    } finally {
+      hideLoading();
+    }
+    if (!picked) {
+      showNotice("未找到下载来源", (state.watch && state.watch.error) || "已安装规则没有找到可用来源，可先安装更多规则后重试。", "bad");
+      return;
+    }
+    const road = (state.watch.roads || [])[picked.roadIndex] || {};
+    const indexes = [];
+    const missing = [];
+    for (const episode of selected) {
+      const index = watchEpisodeIndexForNumber(road, episode);
+      if (index >= 0) indexes.push(index);
+      else missing.push(episode);
+    }
+    if (!indexes.length) {
+      toast("所选剧集在可用来源中不存在，请换几集或稍后重试", "warn", 4600);
+      return;
+    }
+    closeDetailDownloadDialog();
+    if (missing.length) toast(`有 ${missing.length} 集在可用来源中未找到，已跳过`, "warn", 4600);
+    await downloadPlayerEpisodeIndexes(picked.roadIndex, indexes);
   }
 
   function normalizeWatchName(value) {
@@ -7696,9 +9313,12 @@
 
   function watchDownloadNameCandidates() {
     const local = (state.detail && state.detail.local) || {};
+    const player = state.playerContext || {};
     return [
       state.watch && state.watch.name,
       state.watch && state.watch.displayName,
+      player.name,
+      player.displayName,
       local.bangumi_name,
       local.display_name,
     ].map((value) => String(value || "").trim()).filter(Boolean);
@@ -7861,8 +9481,10 @@
 
   async function refreshWatchDownloads() {
     const watching = !!(watchDialog && watchDialog.open && state.watch && state.watch.name);
-    const playingOnline = !!(modal.open && state.playerContext && state.playerContext.kind === "online");
-    if (!watching && !playingOnline) {
+    const playing = !!(modal.open && state.playerContext);
+    const picking = !!(downloadPickerDialog && downloadPickerDialog.open);
+    const detailPicking = !!(detailDownloadDialog && detailDownloadDialog.open);
+    if (!watching && !playing && !picking && !detailPicking) {
       stopWatchDownloadPolling();
       return;
     }
@@ -7884,8 +9506,9 @@
         }
       }
       updateWatchDownloadRows();
-      if (state.playerContext && state.playerContext.kind === "online") refreshPlayerEpisodePanel();
+      if (modal.open && state.playerContext) refreshPlayerEpisodePanel();
       updateDownloadPickerProgress();
+      if (detailDownloadDialog && detailDownloadDialog.open && state.detail) renderDetailDownloadDialog();
     } catch (_) {}
   }
 
@@ -7962,31 +9585,13 @@
       } catch (_) {}
     }
     if (payload && payload.url) {
-      // Do not force a new tab. Show the episode and let the viewer decide.
-      // Keep it inside the centered source popup so the detail page stays put.
-      const wasPlaying = !!(state.playerContext && state.playerContext.kind === "online");
-      if (wasPlaying) {
-        stopVideoPlayback();
-        modalBody.classList.remove("player-mode", "player-immersive");
-        modal.classList.remove("player-mode", "player-immersive", "picker-mode");
-        state.playerContext = null;
-        if (state.detail) {
-          modal.classList.add("detail-fullscreen");
-          renderDetail();
-        } else {
-          closeDialog(modal);
-        }
-      }
-      ensureWatchDialog();
-      watchBody.innerHTML = `
-        <div class="panel-head"><h2>${esc(title)}</h2><span class="badge good">${esc(episodeLabel)}</span></div>
-        <p class="muted small">该来源需要通过播放页观看。点击下面的按钮才会在新窗口打开，不会自动跳转。</p>
-        <div class="dialog-actions">
-          <a class="btn primary" href="${esc(payload.url)}" target="_blank" rel="noopener">打开${payload.media ? "视频" : "播放页"}</a>
-          <button class="btn" data-action="watch-back">返回</button>
-        </div>`;
-      openWatchDialog();
-      return;
+      try {
+        closeWatchDialog();
+        const context = onlinePlayerContext(roadIndex, episodeIndex, watchEpisodeNumber(road, episodeIndex));
+        context.embed = true;
+        openPlayer(payload.url, title, true, context);
+        return;
+      } catch (_) {}
     }
     showNotice("无播放地址", "未解析到可用的视频地址，可返回列表尝试其他来源。", "warn");
   }
@@ -7994,6 +9599,7 @@
   async function switchWatchSource(index, options = {}) {
     const item = state.watch.sources[index];
     if (!item || !item.source) throw new Error("来源不可用");
+    if (!options.auto) state.watch.auto = false;
     const wantedEpisode = Math.max(0, Number(options.episodeIndex) || 0);
     showLoading("正在切换来源…");
     let roads = [];
@@ -8025,6 +9631,7 @@
   async function loadWatchChapters(index) {
     const item = state.watch.sources[index];
     if (!item || !item.source) throw new Error("来源不可用");
+    state.watch.auto = false;
     state.watch.selected = item;
     state.watch.roads = [];
     renderWatch();
@@ -8043,6 +9650,38 @@
 
   async function downloadWatchEpisode(roadIndex, episodeIndex) {
     await queueWatchDownload(roadIndex, episodeIndex, { notify: true });
+  }
+
+  // Retry a failed task directly from the player's episode panel. The task
+  // already stores its rule/source, so this works even when the player was
+  // opened from local cache and no source picker is available.
+  async function retryPlayerDownload(taskId) {
+    const id = String(taskId || "").trim();
+    if (!id) return;
+    const known = (Array.isArray(state.watch.downloadTasks) ? state.watch.downloadTasks : [])
+      .find((task) => String(task.id) === id);
+    const label = known && Number(known.episode) > 0 ? `EP${formatEpisodeNumber(known.episode)}` : "该集";
+    try {
+      const payload = await api(`/api/admin/kazumi/downloads/${encodeURIComponent(id)}/retry`, {
+        method: "POST",
+        admin: true,
+      });
+      const task = payload && payload.task;
+      if (task) {
+        state.watch.downloadTasks = [
+          ...(Array.isArray(state.watch.downloadTasks) ? state.watch.downloadTasks : []).filter((item) => String(item.id) !== String(task.id)),
+          task,
+        ];
+        if (!(state.watch.taskIds instanceof Object)) state.watch.taskIds = {};
+        state.watch.taskIds[Number(task.episode) || 0] = task.id;
+        watchQueuedEpisodeSet().delete(Math.floor(Number(task.episode) || 0));
+      }
+      toast(`${label} 已重新加入下载队列`, "good", 3600);
+      refreshPlayerEpisodePanel();
+      startWatchDownloadPolling();
+    } catch (err) {
+      toast(err && err.message ? err.message : String(err), "bad", 5200);
+    }
   }
 
   async function queueWatchDownload(roadIndex, episodeIndex, options = {}) {
@@ -8140,15 +9779,28 @@
     const dialog = ensureDownloadPickerDialog();
     const roadIndex = Number(state.downloadPicker.roadIndex) || 0;
     const road = (state.watch.roads || [])[roadIndex] || {};
-    const urls = Array.isArray(road.urls) ? road.urls : [];
-    const names = Array.isArray(road.names) ? road.names : [];
+    const { rows } = onlineEpisodeRows({
+      kind: "online",
+      roads: state.watch.roads || [],
+      roadIndex,
+      episode: 0,
+      subjectId: currentWatchSubjectId(),
+    });
     const desc = dialog.querySelector("#download-picker-desc");
-    if (desc) desc.textContent = `${road.name || `线路 ${roadIndex + 1}`} · 共 ${urls.length} 集；已下载和已在队列中的剧集不可重复选择。`;
+    const sourceRule = (state.watch && state.watch.selected && state.watch.selected.rule) || "";
+    if (desc) desc.textContent = `${sourceRule ? `来源 ${sourceRule} · ` : ""}${road.name || `线路 ${roadIndex + 1}`} · 共 ${rows.length} 集；已下载和已在队列中的剧集不可重复选择。`;
     const list = dialog.querySelector("#download-picker-list");
     if (!list) return;
-    list.innerHTML = urls.length ? urls.map((url, index) => {
-      const info = watchRowInfo(watchEpisodeNumber(road, index));
-      const label = names[index] || `第 ${index + 1} 集`;
+    list.innerHTML = rows.length ? rows.map(({ number, index }) => {
+      if (index < 0) {
+        return `<label class="dl-pick-row is-missing">
+          <input type="checkbox" class="dl-pick-check" disabled />
+          <span class="grow">第 ${esc(formatEpisodeNumber(number))} 集</span>
+          <span class="badge muted dl-pick-status">未收录</span>
+        </label>`;
+      }
+      const info = watchRowInfo(number);
+      const label = `第 ${esc(formatEpisodeNumber(number))} 集`;
       const percent = info.running ? watchTaskPercent(info.task) : 0;
       const statusText = info.downloaded ? "✓ 已下载"
         : info.running ? (percent > 0 ? `下载中 ${percent}%` : "下载中")
@@ -8162,7 +9814,7 @@
               : "badge muted";
       return `<label class="dl-pick-row ${info.downloaded ? "is-downloaded" : ""} ${info.queued || info.running ? "is-queued" : ""}">
         <input type="checkbox" class="dl-pick-check" data-index="${index}" ${info.downloaded || info.running || info.queued ? "disabled" : ""} />
-        <span class="grow">${esc(label)}</span>
+        <span class="grow">${label}</span>
         <span class="${statusClass} dl-pick-status">${esc(statusText)}</span>
       </label>`;
     }).join("") : emptyState("◌", "该线路没有剧集");
@@ -8192,6 +9844,7 @@
       const status = row.querySelector(".dl-pick-status");
       if (!box || !status) return;
       const index = Number(box.dataset.index);
+      if (!Number.isInteger(index) || index < 0) return;
       const info = watchRowInfo(watchEpisodeNumber(road, index));
       const percent = info.running ? watchTaskPercent(info.task) : 0;
       row.classList.toggle("is-downloaded", !!info.downloaded);

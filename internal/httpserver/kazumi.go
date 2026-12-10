@@ -168,6 +168,7 @@ func adminKazumiInstall(w http.ResponseWriter, r *http.Request) {
 		writeKazumiError(w, err)
 		return
 	}
+	clearRuleDependentWatchCaches()
 	writeJSON(w, http.StatusOK, map[string]any{"rules": results})
 }
 
@@ -193,6 +194,7 @@ func adminKazumiUpdate(w http.ResponseWriter, r *http.Request) {
 		writeKazumiError(w, err)
 		return
 	}
+	clearRuleDependentWatchCaches()
 	writeJSON(w, http.StatusOK, map[string]any{"rules": results})
 }
 
@@ -207,6 +209,7 @@ func adminKazumiRemove(w http.ResponseWriter, r *http.Request, name string) {
 		writeKazumiError(w, err)
 		return
 	}
+	clearRuleDependentWatchCaches()
 	writeJSON(w, http.StatusOK, map[string]any{"removed": removed})
 }
 

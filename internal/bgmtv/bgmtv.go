@@ -119,6 +119,16 @@ type Tag struct {
 	Count int    `json:"count"`
 }
 
+// CollectionStats is the public collection summary of a subject. Bangumi's
+// v0 subject endpoint returns it as an object; the p1 endpoint may omit it.
+type CollectionStats struct {
+	Wish    int `json:"wish"`
+	Collect int `json:"collect"`
+	Doing   int `json:"doing"`
+	OnHold  int `json:"on_hold"`
+	Dropped int `json:"dropped"`
+}
+
 // Platform describes the broadcast platform returned by the next API.
 type Platform struct {
 	Type   string `json:"type"`
@@ -244,21 +254,22 @@ type InfoField struct {
 
 // Subject is a bgm.tv subject (anime, book, game, ...).
 type Subject struct {
-	ID          int       `json:"id"`
-	URL         string    `json:"url"`
-	Type        int       `json:"type"`
-	Name        string    `json:"name"`
-	NameCN      string    `json:"name_cn"`
-	NameCNCamel string    `json:"nameCN"`
-	Date        string    `json:"date"`
-	Eps         int       `json:"eps"`
-	Images      Images    `json:"images"`
-	Infobox     []Infobox `json:"infobox"`
-	Summary     string    `json:"summary"`
-	Rating      Rating    `json:"rating"`
-	Tags        []Tag     `json:"tags"`
-	MetaTags    []string  `json:"metaTags"`
-	Platform    Platform  `json:"platform"`
+	ID          int              `json:"id"`
+	URL         string           `json:"url"`
+	Type        int              `json:"type"`
+	Name        string           `json:"name"`
+	NameCN      string           `json:"name_cn"`
+	NameCNCamel string           `json:"nameCN"`
+	Date        string           `json:"date"`
+	Eps         int              `json:"eps"`
+	Images      Images           `json:"images"`
+	Infobox     []Infobox        `json:"infobox"`
+	Summary     string           `json:"summary"`
+	Rating      Rating           `json:"rating"`
+	Tags        []Tag            `json:"tags"`
+	MetaTags    []string         `json:"metaTags"`
+	Platform    Platform         `json:"platform"`
+	Collection  *CollectionStats `json:"collection"`
 	// Info is the raw infobox wikitext returned by the next/p1 API used by
 	// Kazumi. It is parsed for aliases when Infobox is absent.
 	Info string `json:"info"`

@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/HanamiSakiP/u-ani/internal/kazumi"
 )
@@ -20,6 +21,9 @@ type kazumiSource struct {
 // handleKazumiSources searches every installed rule in parallel. This mirrors
 // Kazumi's "开始观看" flow: after opening a subject, show all installed source
 // rules that can find it.
+//
+// Results are cached by keyword: the pre-play page paints the previous source
+// list immediately and a stale cache is refreshed in the background.
 func handleKazumiSources(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Keyword string `json:"keyword"`
@@ -33,15 +37,44 @@ func handleKazumiSources(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "keyword is required")
 		return
 	}
-	repo, err := kazumi.CurrentRepository()
+	key := watchCacheKey("sources", strings.ToLower(keyword))
+	if data, at, ok := watchSourcesCache.get(key); ok {
+		writeJSON(w, http.StatusOK, map[string]any{"sources": data, "cached": true})
+		if time.Since(at) >= watchSourcesTTL {
+			go refreshKazumiSources(key, keyword)
+		}
+		return
+	}
+	sources, err := searchKazumiSources(keyword)
 	if err != nil {
 		writeKazumiError(w, err)
 		return
 	}
+	watchSourcesCache.set(key, sources)
+	writeJSON(w, http.StatusOK, map[string]any{"sources": sources})
+}
+
+func refreshKazumiSources(key, keyword string) {
+	if !watchSourcesCache.beginRefresh(key) {
+		return
+	}
+	defer watchSourcesCache.endRefresh(key)
+	sources, err := searchKazumiSources(keyword)
+	if err != nil {
+		// Keep the stale cache instead of blanking the pre-play page.
+		return
+	}
+	watchSourcesCache.set(key, sources)
+}
+
+func searchKazumiSources(keyword string) ([]kazumiSource, error) {
+	repo, err := kazumi.CurrentRepository()
+	if err != nil {
+		return nil, err
+	}
 	rules, err := repo.ListInstalled()
 	if err != nil {
-		writeKazumiError(w, err)
-		return
+		return nil, err
 	}
 
 	type result struct {
@@ -96,7 +129,7 @@ func handleKazumiSources(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sources": out})
+	return out, nil
 }
 
 func normalizeSourceName(value string) string {

@@ -16,12 +16,14 @@ import (
 )
 
 var (
-	timelineMu    sync.Mutex
-	timelineAt    time.Time
-	timelineCache []bgmtv.CalendarDay
+	timelineMu         sync.Mutex
+	timelineAt         time.Time
+	timelineCache      []bgmtv.CalendarDay
+	timelineRefreshing bool
 
-	timelineSeasonMu    sync.Mutex
-	timelineSeasonCache = map[string]timelineSeasonEntry{}
+	timelineSeasonMu         sync.Mutex
+	timelineSeasonCache      = map[string]timelineSeasonEntry{}
+	timelineSeasonRefreshing = map[string]bool{}
 
 	recommendMu    sync.Mutex
 	recommendCache = map[string]recommendEntry{}
@@ -129,33 +131,96 @@ func loadTimelineDiskCache() ([]bgmtv.CalendarDay, bool) {
 	return days, true
 }
 
-func cachedKazumiTimeline(refresh bool) ([]bgmtv.CalendarDay, error) {
+// timelineDiskModTime returns the local cache file's modification time. It is
+// used to decide whether a cached schedule should be refreshed in the
+// background instead of making the user wait for the network.
+func timelineDiskModTime() time.Time {
+	info, err := os.Stat(timelineCachePath())
+	if err != nil {
+		return time.Time{}
+	}
+	return info.ModTime()
+}
+
+// refreshTimelineInBackground updates the local cache without blocking the
+// current request. The previous cache is served immediately so opening the
+// timeline page is instant even when the network is slow or unavailable.
+func refreshTimelineInBackground() {
+	days, err := bgmtv.FetchCalendar()
 	timelineMu.Lock()
 	defer timelineMu.Unlock()
-	if !refresh && len(timelineCache) > 0 && time.Since(timelineAt) < 30*time.Minute {
-		return timelineCache, nil
-	}
-	if !refresh {
-		if len(timelineCache) == 0 {
-			if disk, ok := loadTimelineDiskCache(); ok {
-				timelineCache = disk
-				timelineAt = time.Now()
-				return disk, nil
-			}
-		}
-	}
-	days, err := bgmtv.FetchCalendar()
-	if err != nil {
-		if len(timelineCache) > 0 {
-			return timelineCache, nil
-		}
-		if disk, ok := loadTimelineDiskCache(); ok {
-			return disk, nil
-		}
-		return nil, err
+	timelineRefreshing = false
+	if err != nil || len(days) == 0 {
+		// Keep serving the old cache and avoid retrying on every request while
+		// the network is unavailable.
+		timelineAt = time.Now()
+		return
 	}
 	timelineCache = days
 	timelineAt = time.Now()
+	saveTimelineDiskCache(days)
+}
+
+func cachedKazumiTimeline(refresh bool) ([]bgmtv.CalendarDay, error) {
+	if refresh {
+		days, err := bgmtv.FetchCalendar()
+		if err != nil {
+			timelineMu.Lock()
+			cached := timelineCache
+			timelineMu.Unlock()
+			if len(cached) > 0 {
+				return cached, nil
+			}
+			if disk, ok := loadTimelineDiskCache(); ok {
+				return disk, nil
+			}
+			return nil, err
+		}
+		timelineMu.Lock()
+		timelineCache = days
+		timelineAt = time.Now()
+		timelineMu.Unlock()
+		saveTimelineDiskCache(days)
+		return days, nil
+	}
+
+	timelineMu.Lock()
+	if len(timelineCache) > 0 {
+		days := timelineCache
+		stale := time.Since(timelineAt) >= 30*time.Minute
+		if stale && !timelineRefreshing {
+			timelineRefreshing = true
+			go refreshTimelineInBackground()
+		}
+		timelineMu.Unlock()
+		return days, nil
+	}
+	timelineMu.Unlock()
+
+	// Prefer the on-disk cache. It is returned even when stale; the refresh
+	// happens in the background so the page never waits on the network.
+	if disk, ok := loadTimelineDiskCache(); ok {
+		at := timelineDiskModTime()
+		timelineMu.Lock()
+		timelineCache = disk
+		timelineAt = at
+		stale := at.IsZero() || time.Since(at) >= 30*time.Minute
+		if stale && !timelineRefreshing {
+			timelineRefreshing = true
+			go refreshTimelineInBackground()
+		}
+		timelineMu.Unlock()
+		return disk, nil
+	}
+
+	days, err := bgmtv.FetchCalendar()
+	if err != nil {
+		return nil, err
+	}
+	timelineMu.Lock()
+	timelineCache = days
+	timelineAt = time.Now()
+	timelineMu.Unlock()
 	saveTimelineDiskCache(days)
 	return days, nil
 }
@@ -187,32 +252,88 @@ func loadSeasonTimelineDiskCache(season string) ([]bgmtv.CalendarDay, bool) {
 	return days, true
 }
 
+func seasonTimelineDiskModTime(season string) time.Time {
+	info, err := os.Stat(seasonTimelineCachePath(season))
+	if err != nil {
+		return time.Time{}
+	}
+	return info.ModTime()
+}
+
+func refreshSeasonTimelineInBackground(season string) {
+	days, err := bgmtv.FetchSeasonCalendar(season)
+	timelineSeasonMu.Lock()
+	defer timelineSeasonMu.Unlock()
+	delete(timelineSeasonRefreshing, season)
+	if err != nil || len(days) == 0 {
+		// Throttle retries while keeping the cached season available.
+		if entry, ok := timelineSeasonCache[season]; ok {
+			entry.at = time.Now()
+			timelineSeasonCache[season] = entry
+		}
+		return
+	}
+	timelineSeasonCache[season] = timelineSeasonEntry{at: time.Now(), days: days}
+	saveSeasonTimelineDiskCache(season, days)
+}
+
 // cachedKazumiSeasonTimeline loads a past season's schedule. Unlike the
 // current-season calendar it is cached separately per YYYY-Q key, because
 // browsing several seasons should not evict the one the user returns to.
+// Local cache is returned first and refreshed in the background when stale.
 func cachedKazumiSeasonTimeline(season string, refresh bool) ([]bgmtv.CalendarDay, error) {
-	timelineSeasonMu.Lock()
-	defer timelineSeasonMu.Unlock()
-	if !refresh {
-		if entry, ok := timelineSeasonCache[season]; ok && len(entry.days) > 0 && time.Since(entry.at) < 6*time.Hour {
-			return entry.days, nil
+	if refresh {
+		days, err := bgmtv.FetchSeasonCalendar(season)
+		if err != nil {
+			timelineSeasonMu.Lock()
+			entry, ok := timelineSeasonCache[season]
+			timelineSeasonMu.Unlock()
+			if ok && len(entry.days) > 0 {
+				return entry.days, nil
+			}
+			if disk, ok := loadSeasonTimelineDiskCache(season); ok {
+				return disk, nil
+			}
+			return nil, err
 		}
-		if disk, ok := loadSeasonTimelineDiskCache(season); ok {
-			timelineSeasonCache[season] = timelineSeasonEntry{at: time.Now(), days: disk}
-			return disk, nil
-		}
+		timelineSeasonMu.Lock()
+		timelineSeasonCache[season] = timelineSeasonEntry{at: time.Now(), days: days}
+		timelineSeasonMu.Unlock()
+		saveSeasonTimelineDiskCache(season, days)
+		return days, nil
 	}
+
+	timelineSeasonMu.Lock()
+	if entry, ok := timelineSeasonCache[season]; ok && len(entry.days) > 0 {
+		days := entry.days
+		if time.Since(entry.at) >= 6*time.Hour && !timelineSeasonRefreshing[season] {
+			timelineSeasonRefreshing[season] = true
+			go refreshSeasonTimelineInBackground(season)
+		}
+		timelineSeasonMu.Unlock()
+		return days, nil
+	}
+	timelineSeasonMu.Unlock()
+
+	if disk, ok := loadSeasonTimelineDiskCache(season); ok {
+		at := seasonTimelineDiskModTime(season)
+		timelineSeasonMu.Lock()
+		timelineSeasonCache[season] = timelineSeasonEntry{at: at, days: disk}
+		if (at.IsZero() || time.Since(at) >= 6*time.Hour) && !timelineSeasonRefreshing[season] {
+			timelineSeasonRefreshing[season] = true
+			go refreshSeasonTimelineInBackground(season)
+		}
+		timelineSeasonMu.Unlock()
+		return disk, nil
+	}
+
 	days, err := bgmtv.FetchSeasonCalendar(season)
 	if err != nil {
-		if entry, ok := timelineSeasonCache[season]; ok && len(entry.days) > 0 {
-			return entry.days, nil
-		}
-		if disk, ok := loadSeasonTimelineDiskCache(season); ok {
-			return disk, nil
-		}
 		return nil, err
 	}
+	timelineSeasonMu.Lock()
 	timelineSeasonCache[season] = timelineSeasonEntry{at: time.Now(), days: days}
+	timelineSeasonMu.Unlock()
 	saveSeasonTimelineDiskCache(season, days)
 	return days, nil
 }
@@ -480,9 +601,11 @@ func resetKazumiBrowseCacheMemory() {
 	timelineMu.Lock()
 	timelineCache = nil
 	timelineAt = time.Time{}
+	timelineRefreshing = false
 	timelineMu.Unlock()
 	timelineSeasonMu.Lock()
 	timelineSeasonCache = map[string]timelineSeasonEntry{}
+	timelineSeasonRefreshing = map[string]bool{}
 	timelineSeasonMu.Unlock()
 	recommendMu.Lock()
 	recommendCache = map[string]recommendEntry{}
@@ -648,10 +771,20 @@ func subjectPayload(subject *bgmtv.Subject, detail bool) map[string]any {
 		"score":     subject.Rating.Score,
 		"rank":      subject.Rating.Rank,
 		"total":     subject.Rating.Total,
+		"eps":       subject.Eps,
 		"meta_tags": nonNilStrings(subject.MetaTags),
 		"aliases":   subject.SearchNames(),
 		"url":       subject.URL,
 		"type":      subject.Type,
+	}
+	if subject.Collection != nil {
+		out["collection_stats"] = map[string]any{
+			"wish":    subject.Collection.Wish,
+			"collect": subject.Collection.Collect,
+			"doing":   subject.Collection.Doing,
+			"on_hold": subject.Collection.OnHold,
+			"dropped": subject.Collection.Dropped,
+		}
 	}
 	names := append([]string{subject.Name, subject.NameCN}, subject.SearchNames()...)
 	applyDownloadedInfo(out, subject.ID, names...)

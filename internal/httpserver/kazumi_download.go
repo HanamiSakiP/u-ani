@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/HanamiSakiP/u-ani/internal/controllers"
 	"github.com/HanamiSakiP/u-ani/internal/kazumi"
@@ -51,12 +52,37 @@ func adminKazumiChapters(w http.ResponseWriter, r *http.Request) {
 		writeKazumiError(w, err)
 		return
 	}
+	key := watchCacheKey("chapters", strings.ToLower(rule.Name), body.Source)
+	if data, at, ok := watchChaptersCache.get(key); ok {
+		writeJSON(w, http.StatusOK, map[string]any{"roads": data, "cached": true})
+		if time.Since(at) >= watchChaptersTTL {
+			go refreshKazumiChapters(key, rule.Name, body.Source)
+		}
+		return
+	}
 	roads, err := kazumi.Chapters(rule, body.Source)
 	if err != nil {
 		writeKazumiError(w, err)
 		return
 	}
+	watchChaptersCache.set(key, roads)
 	writeJSON(w, http.StatusOK, map[string]any{"roads": roads})
+}
+
+func refreshKazumiChapters(key, ruleName, source string) {
+	if !watchChaptersCache.beginRefresh(key) {
+		return
+	}
+	defer watchChaptersCache.endRefresh(key)
+	rule, err := kazumi.CurrentRule(ruleName)
+	if err != nil {
+		return
+	}
+	roads, err := kazumi.Chapters(rule, source)
+	if err != nil {
+		return
+	}
+	watchChaptersCache.set(key, roads)
 }
 
 func adminKazumiStartDownload(w http.ResponseWriter, r *http.Request) {
@@ -170,6 +196,7 @@ func adminKazumiRuleFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	clearRuleDependentWatchCaches()
 	writeJSON(w, http.StatusOK, map[string]any{"name": name, "saved": true})
 }
 

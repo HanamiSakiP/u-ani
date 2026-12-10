@@ -514,14 +514,61 @@ func handleKazumiEpisodeComments(w http.ResponseWriter, r *http.Request, rawID s
 		writeError(w, http.StatusBadRequest, "episode query is required (>=1)")
 		return
 	}
+	key := watchCacheKey("episode-comments", strconv.Itoa(subjectID), strconv.Itoa(episode))
 	if localOnlySectionRequest(r) {
+		if data, _, ok := episodeCommentsCache.get(key); ok {
+			writeCachedEpisodeComments(w, data)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"episode": nil, "items": []any{}, "cached": false})
 		return
 	}
-	info, comments, err := bgmtv.FetchEpisodeComments(subjectID, episode)
+	// Serve the previous payload immediately so the player's 评论 tab does not
+	// wait for Bangumi, then refresh it in the background when it gets stale.
+	if r.URL.Query().Get("refresh") != "1" {
+		if data, at, ok := episodeCommentsCache.get(key); ok {
+			writeCachedEpisodeComments(w, data)
+			if time.Since(at) >= episodeCommentTTL {
+				go refreshKazumiEpisodeComments(key, subjectID, episode)
+			}
+			return
+		}
+	}
+	payload, err := fetchKazumiEpisodeComments(subjectID, episode)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
+	}
+	episodeCommentsCache.set(key, payload)
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func writeCachedEpisodeComments(w http.ResponseWriter, data json.RawMessage) {
+	var payload map[string]any
+	if err := json.Unmarshal(data, &payload); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"episode": nil, "items": []any{}, "cached": true})
+		return
+	}
+	payload["cached"] = true
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func refreshKazumiEpisodeComments(key string, subjectID, episode int) {
+	if !episodeCommentsCache.beginRefresh(key) {
+		return
+	}
+	defer episodeCommentsCache.endRefresh(key)
+	payload, err := fetchKazumiEpisodeComments(subjectID, episode)
+	if err != nil {
+		return
+	}
+	episodeCommentsCache.set(key, payload)
+}
+
+func fetchKazumiEpisodeComments(subjectID, episode int) (map[string]any, error) {
+	info, comments, err := bgmtv.FetchEpisodeComments(subjectID, episode)
+	if err != nil {
+		return nil, err
 	}
 	var episodePayload any
 	if info != nil {
@@ -535,10 +582,10 @@ func handleKazumiEpisodeComments(w http.ResponseWriter, r *http.Request, rawID s
 			"air_date": info.AirDate,
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"episode": episodePayload,
 		"items":   episodeCommentItems(comments),
-	})
+	}, nil
 }
 
 func episodeCommentItems(comments []bgmtv.Comment) []map[string]any {
