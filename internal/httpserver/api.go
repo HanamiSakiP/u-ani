@@ -3,6 +3,7 @@ package httpserver
 import (
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -11,7 +12,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
+	"github.com/HanamiSakiP/u-ani/internal/bgmtv"
 	"github.com/HanamiSakiP/u-ani/internal/config"
 	"github.com/HanamiSakiP/u-ani/internal/controllers"
 	"github.com/HanamiSakiP/u-ani/internal/db"
@@ -82,17 +85,63 @@ func sortedEpisodes(set map[int]bool) []int {
 	return out
 }
 
+// recentUpdateTime returns the most recent of the local subscription update
+// and the last aired episode. The 追番 "最近更新" sort used only the stored
+// follow timestamp, which is zero for older imports and never changes when an
+// episode merely airs, so rows appeared in alphabetical order instead.
+func recentUpdateTime(updated int64, meta itemMeta) int64 {
+	// A completed show's broadcast end date already is the last episode's air
+	// date. Do not add the episode offset again: that pushed recently finished
+	// shows weeks into the future and made them sort above still-airing shows.
+	if meta.completed {
+		if end, ok := bgmtv.ParseSubjectDate(meta.endDate); ok {
+			return end.Unix()
+		}
+	}
+	date := strings.TrimSpace(meta.airDate)
+	episodes := meta.airedEpisodes
+	if meta.completed && meta.totalEpisodes > 0 {
+		episodes = meta.totalEpisodes
+	}
+	if date == "" || episodes <= 0 {
+		return updated
+	}
+	start, ok := bgmtv.ParseSubjectDate(date)
+	if !ok {
+		return updated
+	}
+	last := start.AddDate(0, 0, (episodes-1)*7)
+	if meta.completed {
+		// Completed shows keep sorting by their actual last episode even when a
+		// local sync or download touched the subscription row more recently.
+		return last.Unix()
+	}
+	if meta.inTimeline {
+		// For a currently airing show, "最近更新" means the latest broadcast
+		// episode, not when the subscription row was added or refreshed.
+		return last.Unix()
+	}
+	if last.Unix() > updated {
+		return last.Unix()
+	}
+	return updated
+}
+
 func followedItem(f *db.Followed, b *db.Bangumi) map[string]any {
 	meta := itemMetaForName(b.Name)
 	kazumiEpisodes, kazumiPlayer := kazumiDownloadInfoForMeta(meta)
 	downloaded := len(kazumiEpisodes) > 0
+	updateDay := b.UpdateDay
+	if meta.updateDay != "" {
+		updateDay = meta.updateDay
+	}
 	return map[string]any{
 		"id":               b.ID,
 		"subject_id":       meta.subjectID,
 		"name":             b.Name,
 		"bangumi_name":     b.Name,
 		"subtitle_group":   nonNilStrings(b.SubtitleGroup),
-		"update_day":       b.UpdateDay,
+		"update_day":       updateDay,
 		"cover":            localCoverPath(b.Cover),
 		"status":           f.Status,
 		"episodes":         sortedEpisodes(f.Episodes),
@@ -114,7 +163,165 @@ func followedItem(f *db.Followed, b *db.Bangumi) map[string]any {
 		"downloaded_count": len(kazumiEpisodes),
 		"kazumi_episodes":  kazumiEpisodes,
 		"player":           kazumiPlayer,
+		"total_episodes":   meta.totalEpisodes,
+		"air_date":         meta.airDate,
+		"end_date":         meta.endDate,
+		"aired_episodes":   meta.airedEpisodes,
+		"completed":        meta.completed,
+		"airing":           meta.inTimeline,
+		"recent_time":      recentUpdateTime(f.UpdatedTime, meta),
 	}
+}
+
+// cachedInfoField mirrors the JSON shape of bgmtv.InfoField stored in the
+// overview cache.
+type cachedInfoField struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+type overviewEpisodeInfo struct {
+	Eps           int               `json:"eps"`
+	Date          string            `json:"date"`
+	Info          string            `json:"info"`
+	InfoFields    []cachedInfoField `json:"info_fields"`
+	TotalEpisodes int               `json:"total_episodes"`
+	EndDate       string            `json:"end_date"`
+	AiredEpisodes int               `json:"aired_episodes"`
+	Completed     *bool             `json:"completed"`
+}
+
+// resolveAiringProgress fills the airing fields exposed to the Web UI. An
+// explicit completed flag or broadcast end date is authoritative. A show listed
+// in the current-season 时间表 stays "airing" even when the weekly estimate
+// reaches the planned total; otherwise that estimate decides completion.
+func resolveAiringProgress(total int, airDate, endDate string, aired int, completed *bool, now time.Time, inTimeline bool) (int, bool) {
+	today := now.Format("2006-01-02")
+	endKnown := false
+	endPassed := false
+	if end, ok := bgmtv.ParseSubjectDate(endDate); ok {
+		endKnown = true
+		endPassed = end.Format("2006-01-02") <= today
+	}
+	if completed != nil && *completed {
+		if total > 0 {
+			aired = total
+		}
+		return aired, true
+	}
+	if endPassed {
+		if total > 0 {
+			aired = total
+		}
+		return aired, true
+	}
+	if total > 0 {
+		if aired <= 0 {
+			aired = bgmtv.EstimateAiredEpisodes(airDate, total, now)
+		}
+		if aired > total {
+			aired = total
+		}
+	} else if inTimeline && aired <= 0 {
+		// The timeline can lack a planned total. Still estimate the latest
+		// broadcast episode so "更新中" shows progress and sorting has a date.
+		aired = bgmtv.EstimateAiredEpisodes(airDate, 0, now)
+	}
+	if aired < 0 {
+		aired = 0
+	}
+	if endKnown {
+		// A future end date means the show is still airing even when the
+		// weekly estimate happens to reach the planned total early.
+		return aired, false
+	}
+	if inTimeline {
+		// The current-season 时间表 is the source of truth for "still airing":
+		// a mid-season break can make the date estimate reach the planned total
+		// early, but the show must keep its 更新中 badge until it actually
+		// finishes.
+		return aired, false
+	}
+	return aired, total > 0 && aired >= total
+}
+
+// subjectTotalEpisodes returns the most reliable total episode count available
+// from cached subject metadata. The API's eps field is often 0 for older or
+// still-airing shows, so the parsed infobox is used as a fallback.
+func subjectTotalEpisodes(explicit int, info string, fields []cachedInfoField) int {
+	if explicit > 0 {
+		return explicit
+	}
+	for _, field := range fields {
+		if !isEpisodeCountKey(field.Key) {
+			continue
+		}
+		if value := leadingInt(field.Value); value > 0 {
+			return value
+		}
+	}
+	for _, line := range strings.Split(info, "\n") {
+		line = strings.TrimSpace(line)
+		line = strings.TrimSpace(strings.TrimPrefix(line, "|"))
+		index := strings.IndexAny(line, "=:：")
+		if index <= 0 {
+			continue
+		}
+		if !isEpisodeCountKey(strings.TrimSpace(line[:index])) {
+			continue
+		}
+		if value := leadingInt(strings.TrimSpace(line[index+1:])); value > 0 {
+			return value
+		}
+	}
+	// The current-season 时间表 summary is not an infobox: entries look like
+	// "12话 / 2026年10月5日 / ..." and used to leave the total at 0, so the
+	// 更新中 progress badge had no episode count.
+	for _, part := range strings.Split(info, "/") {
+		part = strings.TrimSpace(part)
+		if !strings.ContainsAny(part, "话話集") {
+			continue
+		}
+		if value := leadingInt(part); value > 0 {
+			return value
+		}
+	}
+	return 0
+}
+
+func isEpisodeCountKey(key string) bool {
+	key = strings.ToLower(strings.TrimSpace(key))
+	for _, token := range []string{"话数", "話數", "集数", "集數"} {
+		if strings.Contains(key, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func leadingInt(value string) int {
+	value = strings.TrimSpace(value)
+	value = strings.TrimLeft(value, "全共约約")
+	value = strings.TrimSpace(value)
+	start := -1
+	for index, r := range value {
+		if r >= '0' && r <= '9' {
+			start = index
+			break
+		}
+		if r != ' ' && r != '\t' {
+			return 0
+		}
+	}
+	if start < 0 {
+		return 0
+	}
+	end := start
+	for end < len(value) && value[end] >= '0' && value[end] <= '9' {
+		end++
+	}
+	n, _ := strconv.Atoi(value[start:end])
+	return n
 }
 
 // itemMetaForName resolves aliases, subject link and collection state once so
@@ -126,6 +333,13 @@ type itemMeta struct {
 	customAliases []string
 	collection    int
 	cached        bool
+	totalEpisodes int
+	airDate       string
+	endDate       string
+	airedEpisodes int
+	completed     bool
+	inTimeline    bool
+	updateDay     string
 }
 
 func itemMetaForName(name string) itemMeta {
@@ -158,6 +372,7 @@ func itemMetaForName(name string) itemMeta {
 			meta.names = append(meta.names, alias)
 		}
 	}
+	var completed *bool
 	if subjectID, err := db.Conn.GetSubjectIDByBangumiName(name); err == nil && subjectID > 0 {
 		meta.subjectID = subjectID
 		if value, err := db.Conn.GetBangumiCollection(subjectID); err == nil && value > 0 {
@@ -165,8 +380,65 @@ func itemMetaForName(name string) itemMeta {
 		}
 		if cache, err := db.Conn.GetBangumiCache(int64(subjectID)); err == nil && cache.Overview != "" {
 			meta.cached = true
+			var overview overviewEpisodeInfo
+			if json.Unmarshal([]byte(cache.Overview), &overview) == nil {
+				meta.totalEpisodes = overview.TotalEpisodes
+				if meta.totalEpisodes <= 0 {
+					meta.totalEpisodes = subjectTotalEpisodes(overview.Eps, overview.Info, overview.InfoFields)
+				}
+				meta.airDate = strings.TrimSpace(overview.Date)
+				if meta.airDate == "" {
+					// Cached overviews often only carry the first broadcast
+					// date inside the summary text ("12话 / 2025年7月7日 / ...").
+					if date, ok := bgmtv.ParseSubjectDate(overview.Info); ok {
+						meta.airDate = date.Format("2006-01-02")
+					}
+				}
+				meta.endDate = strings.TrimSpace(overview.EndDate)
+				if meta.endDate == "" {
+					meta.endDate = bgmtv.InfoEndDate(overview.Info)
+				}
+				meta.airedEpisodes = overview.AiredEpisodes
+				completed = overview.Completed
+			}
 		}
 	}
+	// A subject the user marked as 看过 is finished from their point of view,
+	// even when the cached overview only has a vague season ("2026年冬") and no
+	// episode count. Without this it stayed "更新中" forever.
+	if meta.collection == 2 {
+		done := true
+		completed = &done
+	}
+	// The current-season timetable is the authoritative "still airing" signal
+	// for the 更新中 badge. It also fills missing total/air-date values for
+	// subscriptions that have no subject cache yet.
+	lookup := loadCalendarTimelineLookup()
+	if item, ok := lookup.itemFor(meta); ok {
+		meta.inTimeline = true
+		if day := lookup.dayFor(meta); day != "" {
+			meta.updateDay = calendarDayName(day)
+		}
+		if meta.totalEpisodes <= 0 {
+			meta.totalEpisodes = subjectTotalEpisodes(item.Eps, item.Info, nil)
+		}
+		if meta.airDate == "" {
+			meta.airDate = strings.TrimSpace(item.Date)
+			if meta.airDate == "" {
+				// Calendar entries often leave date empty and only expose the
+				// first broadcast date inside the summary text.
+				if date, ok := bgmtv.ParseSubjectDate(item.Info); ok {
+					meta.airDate = date.Format("2006-01-02")
+				}
+			}
+		}
+		if meta.endDate == "" {
+			meta.endDate = bgmtv.InfoEndDate(item.Info)
+		}
+	}
+	meta.airedEpisodes, meta.completed = resolveAiringProgress(
+		meta.totalEpisodes, meta.airDate, meta.endDate, meta.airedEpisodes, completed, time.Now(), meta.inTimeline,
+	)
 	return meta
 }
 
@@ -483,6 +755,7 @@ func bangumiSummary(item map[string]any) map[string]any {
 		"display_name", "update_day", "episodes", "subtitle", "include",
 		"exclude", "regex", "season", "episode_offset", "is_script",
 		"collection_type", "aliases", "custom_aliases", "cached", "downloaded", "kazumi_episodes",
+		"total_episodes", "air_date", "end_date", "aired_episodes", "completed", "airing", "recent_time",
 	} {
 		if value, ok := item[key]; ok {
 			out[key] = value
@@ -552,6 +825,13 @@ func handleIndex(w http.ResponseWriter, r *http.Request, kind string) {
 
 	// 追番优先显示已经下载视频的封面信息并排在前面（仅本地信息）。
 	sort.SliceStable(data, func(i, j int) bool {
+		if !old {
+			ci, _ := data[i]["completed"].(bool)
+			cj, _ := data[j]["completed"].(bool)
+			if ci != cj {
+				return !ci
+			}
+		}
 		di, _ := data[i]["downloaded"].(bool)
 		dj, _ := data[j]["downloaded"].(bool)
 		if di != dj {
@@ -573,9 +853,28 @@ func handleIndex(w http.ResponseWriter, r *http.Request, kind string) {
 }
 
 func sortByUpdated(items []map[string]any, ascending bool) {
+	itemTime := func(item map[string]any) int64 {
+		if value, ok := item["recent_time"].(int64); ok && value > 0 {
+			return value
+		}
+		if value, ok := item["updated_time"].(int64); ok {
+			return value
+		}
+		return 0
+	}
 	sort.SliceStable(items, func(i, j int) bool {
-		left, _ := items[i]["updated_time"].(int64)
-		right, _ := items[j]["updated_time"].(int64)
+		if !ascending {
+			// 追番 "最近更新" must keep still-airing shows above finished ones.
+			// Older subscriptions often have no air date at all, so relying on
+			// their timestamp alone still pushed completed shows to the top.
+			leftDone, _ := items[i]["completed"].(bool)
+			rightDone, _ := items[j]["completed"].(bool)
+			if leftDone != rightDone {
+				return !leftDone
+			}
+		}
+		left := itemTime(items[i])
+		right := itemTime(items[j])
 		if left == 0 {
 			left = 1
 		}
@@ -660,6 +959,152 @@ func intSlice(value any) []int {
 	}
 }
 
+// calendarTimelineLookup maps the current season's timetable entries to their
+// weekday. 放送日历 uses this so a subscription always lands on the same day as
+// the 时间表 current quarter, even when the stored update_day is missing or
+// stale. Only the lookup is shared; the timeline data itself is not modified.
+type calendarTimelineLookup struct {
+	bySubject  map[int]string
+	byName     map[string]string
+	itemByID   map[int]bgmtv.CalendarItem
+	itemByName map[string]bgmtv.CalendarItem
+}
+
+// peekKazumiTimeline returns the already loaded current-season timetable
+// without touching the network or replacing its contents. 放送日历 only needs a
+// read-only reference; the 时间表 page itself remains the only writer.
+func peekKazumiTimeline() []bgmtv.CalendarDay {
+	timelineMu.Lock()
+	if len(timelineCache) > 0 {
+		days := timelineCache
+		timelineMu.Unlock()
+		return days
+	}
+	timelineMu.Unlock()
+	if disk, ok := loadTimelineDiskCache(); ok {
+		timelineMu.Lock()
+		if len(timelineCache) == 0 {
+			timelineCache = disk
+			timelineAt = timelineDiskModTime()
+		}
+		days := timelineCache
+		timelineMu.Unlock()
+		return days
+	}
+	return nil
+}
+
+func loadCalendarTimelineLookup() calendarTimelineLookup {
+	lookup := calendarTimelineLookup{
+		bySubject:  map[int]string{},
+		byName:     map[string]string{},
+		itemByID:   map[int]bgmtv.CalendarItem{},
+		itemByName: map[string]bgmtv.CalendarItem{},
+	}
+	days := peekKazumiTimeline()
+	for _, day := range days {
+		key := calendarDayKey(day.Weekday.En)
+		if key == "" {
+			continue
+		}
+		for _, item := range day.Items {
+			if item.ID > 0 {
+				lookup.bySubject[item.ID] = key
+				lookup.itemByID[item.ID] = item
+			}
+			for _, name := range []string{item.Name, item.NameCN} {
+				if normalized := normalizeCalendarTitle(name); normalized != "" {
+					lookup.byName[normalized] = key
+					lookup.itemByName[normalized] = item
+				}
+			}
+		}
+	}
+	return lookup
+}
+
+// itemFor returns the timeline entry matching a subscription by subject id or
+// any known title/alias.
+func (lookup calendarTimelineLookup) itemFor(meta itemMeta) (bgmtv.CalendarItem, bool) {
+	if meta.subjectID > 0 {
+		if item, ok := lookup.itemByID[meta.subjectID]; ok {
+			return item, true
+		}
+	}
+	for _, name := range meta.names {
+		if item, ok := lookup.itemByName[normalizeCalendarTitle(name)]; ok {
+			return item, true
+		}
+	}
+	return bgmtv.CalendarItem{}, false
+}
+
+func (lookup calendarTimelineLookup) dayFor(meta itemMeta) string {
+	if meta.subjectID > 0 {
+		if day, ok := lookup.bySubject[meta.subjectID]; ok {
+			return day
+		}
+	}
+	for _, name := range meta.names {
+		if day, ok := lookup.byName[normalizeCalendarTitle(name)]; ok {
+			return day
+		}
+	}
+	return ""
+}
+
+func calendarDayKey(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "mon", "monday", "周一", "星期一":
+		return "mon"
+	case "tue", "tuesday", "周二", "星期二":
+		return "tue"
+	case "wed", "wednesday", "周三", "星期三":
+		return "wed"
+	case "thu", "thursday", "周四", "星期四":
+		return "thu"
+	case "fri", "friday", "周五", "星期五":
+		return "fri"
+	case "sat", "saturday", "周六", "星期六":
+		return "sat"
+	case "sun", "sunday", "周日", "星期日", "星期天":
+		return "sun"
+	default:
+		return ""
+	}
+}
+
+func normalizeCalendarTitle(value string) string {
+	var builder strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(value)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			builder.WriteRune(r)
+		}
+	}
+	return builder.String()
+}
+
+func calendarDayName(key string) string {
+	switch key {
+	case "mon":
+		return "Mon"
+	case "tue":
+		return "Tue"
+	case "wed":
+		return "Wed"
+	case "thu":
+		return "Thu"
+	case "fri":
+		return "Fri"
+	case "sat":
+		return "Sat"
+	case "sun":
+		return "Sun"
+	default:
+		return ""
+	}
+}
+
 func handleCalendar(w http.ResponseWriter, r *http.Request) {
 	if err := ensureDB(); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -671,23 +1116,35 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out := map[string]any{
-		"sat": nil,
-		"sun": nil,
-		"mon": nil,
-		"tue": nil,
-		"wed": nil,
-		"thu": nil,
-		"fri": nil,
+	lists := map[string][]map[string]any{
+		"sat": {}, "sun": {}, "mon": {}, "tue": {},
+		"wed": {}, "thu": {}, "fri": {},
 	}
 	latestEpisodes := controllers.CalendarEpisodeCache()
-	for day, items := range weekly {
-		list := make([]map[string]any, 0, len(items))
+	timeline := loadCalendarTimelineLookup()
+	for _, items := range weekly {
 		for _, item := range items {
-			// The broadcast calendar is the user's own current-season schedule,
-			// so only actively followed bangumi belong here. Timetable-only
-			// entries and soft-deleted subscriptions (status 0) are omitted.
+			// The broadcast calendar only contains the user's own
+			// subscriptions. Timetable-only entries and soft-deleted
+			// subscriptions are omitted.
 			if item.FollowedStatus == nil || *item.FollowedStatus == db.FollowedStatusDeleted {
+				continue
+			}
+			meta := itemMetaForName(item.Name)
+			// A finished show must leave 放送日历 even when the source calendar
+			// or a manual subscription keeps the bangumi row marked as updating.
+			// A row the source already marked as ended only stays when it is
+			// still present in the current-season 时间表.
+			if meta.completed || (item.Status == db.BangumiStatusEnd && !meta.inTimeline) {
+				continue
+			}
+			// Prefer the 时间表 current-quarter weekday, then fall back to the
+			// locally stored day for shows that are not in this season's list.
+			day := timeline.dayFor(meta)
+			if day == "" {
+				day = calendarDayKey(item.UpdateDay)
+			}
+			if day == "" {
 				continue
 			}
 			subs, _ := db.Conn.GetSubtitlesByIDs(item.SubtitleGroup)
@@ -699,18 +1156,22 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 				"id":             item.ID,
 				"cover":          localCoverPath(item.Cover),
 				"name":           item.Name,
-				"update_day":     item.UpdateDay,
+				"update_day":     calendarDayName(day),
 				"status":         nullableInt(item.FollowedStatus),
 				"episode":        nullableInt(item.Episode),
 				"subtitle_group": subtitleNames,
 				"followed":       false,
+				"total_episodes": meta.totalEpisodes,
+				"air_date":       meta.airDate,
+				"end_date":       meta.endDate,
+				"aired_episodes": meta.airedEpisodes,
+				"completed":      meta.completed,
 			}
 			if info, ok := latestEpisodes[item.Name]; ok && info.Episode > 0 {
 				entry["latest_episode"] = info.Episode
 				entry["latest_episode_updated"] = info.UpdatedAt
 				entry["latest_episode_source"] = info.Source
 			}
-			meta := itemMetaForName(item.Name)
 			kazumiEpisodes, _ := kazumiDownloadInfoForMeta(meta)
 			applyDownloadedInfo(entry, meta.subjectID, meta.names...)
 			if followed, err := db.Conn.GetFollowedNotDeleted(item.Name); err == nil {
@@ -734,9 +1195,16 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 				entry["episode_offset"] = followed.EpisodeOffset
 				entry["display_name"] = followed.DisplayName
 			}
-			list = append(list, entry)
+			lists[day] = append(lists[day], entry)
 		}
-		out[day] = list
+	}
+	out := map[string]any{}
+	for _, day := range []string{"sat", "sun", "mon", "tue", "wed", "thu", "fri"} {
+		if len(lists[day]) == 0 {
+			out[day] = nil
+			continue
+		}
+		out[day] = lists[day]
 	}
 	writeJSON(w, http.StatusOK, out)
 }

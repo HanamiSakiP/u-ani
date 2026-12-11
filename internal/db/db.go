@@ -570,6 +570,12 @@ func (d *DB) SetBangumiCover(name, cover string) error {
 	return err
 }
 
+// SetBangumiUpdateDay repairs the stored broadcast weekday for a subscription.
+func (d *DB) SetBangumiUpdateDay(name, updateDay string) error {
+	_, err := d.Exec("UPDATE bangumi SET update_day = ? WHERE name = ?", updateDay, name)
+	return err
+}
+
 func (d *DB) HasUpdating() (bool, error) {
 	var n int
 	err := d.QueryRow("SELECT COUNT(*) FROM bangumi WHERE status = ?", BangumiStatusUpdating).Scan(&n)
@@ -703,10 +709,13 @@ func (d *DB) GetUpdatingBangumi(status *int) (map[string][]WeeklyBangumi, error)
 	if err := d.RefreshLifecycle(time.Now().Unix()); err != nil {
 		return nil, err
 	}
+	// Active source-calendar entries are always included. Followed entries stay
+	// in the calendar even when the source marked the bangumi row as ended,
+	// otherwise a subscription that is still airing silently disappears.
 	query := `SELECT b.id, b.name, b.subtitle_group, b.update_day, b.cover, b.status, f.status, f.episodes
 		FROM bangumi b LEFT JOIN followed f ON b.name = f.bangumi_name
-		WHERE b.status = ?`
-	args := []any{BangumiStatusUpdating}
+		WHERE (b.status = ? OR f.status = ? OR f.status = ?)`
+	args := []any{BangumiStatusUpdating, FollowedStatusFollowed, FollowedStatusUpdated}
 	if status != nil {
 		query += " AND f.status = ?"
 		args = append(args, *status)
@@ -716,14 +725,14 @@ func (d *DB) GetUpdatingBangumi(status *int) (map[string][]WeeklyBangumi, error)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := map[string][]WeeklyBangumi{}
+	var items []WeeklyBangumi
 	for rows.Next() {
 		var item WeeklyBangumi
 		var subtitle string
 		var fstatus sql.NullInt64
 		var episodes sql.NullString
 		if err := rows.Scan(&item.ID, &item.Name, &subtitle, &item.UpdateDay, &item.Cover, &item.Status, &fstatus, &episodes); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		item.SubtitleGroup = decodeStringList(subtitle)
@@ -743,10 +752,89 @@ func (d *DB) GetUpdatingBangumi(status *int) (map[string][]WeeklyBangumi, error)
 				item.Episode = &max
 			}
 		}
-		key := strings.ToLower(item.UpdateDay)
+		items = append(items, item)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	// Repair unknown weekdays only after the result set is closed. The SQLite
+	// connection is limited to a single open query, so nested lookups while
+	// iterating would deadlock.
+	out := map[string][]WeeklyBangumi{}
+	for _, item := range items {
+		key := normalizeCalendarDayKey(item.UpdateDay)
+		if key == "" {
+			// Older subscriptions synced from Bangumi often store "Unknown".
+			// Derive the weekday from the cached subject air date and repair the
+			// row so the next refresh is instant.
+			if day := d.cachedSubjectWeekday(item.Name); day != "" {
+				key = normalizeCalendarDayKey(day)
+				item.UpdateDay = day
+				_ = d.SetBangumiUpdateDay(item.Name, day)
+			}
+		}
+		if key == "" {
+			key = strings.ToLower(strings.TrimSpace(item.UpdateDay))
+		}
 		out[key] = append(out[key], item)
 	}
-	return out, rows.Err()
+	return out, nil
+}
+
+// normalizeCalendarDayKey maps weekday names to the lowercase keys used by the
+// weekly calendar API. Unknown/empty values return "".
+func normalizeCalendarDayKey(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "mon", "monday", "周一", "星期一":
+		return "mon"
+	case "tue", "tuesday", "周二", "星期二":
+		return "tue"
+	case "wed", "wednesday", "周三", "星期三":
+		return "wed"
+	case "thu", "thursday", "周四", "星期四":
+		return "thu"
+	case "fri", "friday", "周五", "星期五":
+		return "fri"
+	case "sat", "saturday", "周六", "星期六":
+		return "sat"
+	case "sun", "sunday", "周日", "星期日", "星期天":
+		return "sun"
+	default:
+		return ""
+	}
+}
+
+func calendarDayFromDate(value string) string {
+	value = strings.TrimSpace(value)
+	for _, layout := range []string{"2006-01-02", "2006-1-2", "2006/01/02", "2006/1/2"} {
+		if date, err := time.Parse(layout, value); err == nil {
+			day := strings.ToLower(date.Weekday().String()[:3])
+			return strings.ToUpper(day[:1]) + day[1:]
+		}
+	}
+	return ""
+}
+
+// cachedSubjectWeekday derives the broadcast weekday from the cached overview's
+// air date when the bangumi row itself has no usable update_day.
+func (d *DB) cachedSubjectWeekday(name string) string {
+	subjectID, err := d.GetSubjectIDByBangumiName(name)
+	if err != nil || subjectID <= 0 {
+		return ""
+	}
+	cache, err := d.GetBangumiCache(int64(subjectID))
+	if err != nil || cache == nil || cache.Overview == "" {
+		return ""
+	}
+	var overview struct {
+		Date string `json:"date"`
+	}
+	if json.Unmarshal([]byte(cache.Overview), &overview) != nil {
+		return ""
+	}
+	return calendarDayFromDate(overview.Date)
 }
 
 func scanFollowed(scanner interface{ Scan(...any) error }) (Followed, error) {

@@ -140,6 +140,7 @@ func Add(name string, episode *int, seasonOverride *int, episodeOffset *int, dis
 			return Result{Status: "warning", Message: fmt.Sprintf("%s already followed", bangumi.Name)}
 		}
 		followed.Status = db.FollowedStatusFollowed
+		followed.UpdatedTime = time.Now().Unix()
 		if seasonOverride != nil {
 			followed.Season = *seasonOverride
 		}
@@ -154,7 +155,7 @@ func Add(name string, episode *int, seasonOverride *int, episodeOffset *int, dis
 			BangumiName:   name,
 			Episodes:      map[int]bool{},
 			Status:        db.FollowedStatusFollowed,
-			UpdatedTime:   0,
+			UpdatedTime:   time.Now().Unix(),
 			Season:        resolvedSeason,
 			EpisodeOffset: 0,
 			DisplayName:   resolvedDisplay,
@@ -259,6 +260,7 @@ func addBgmSubject(subject *bgmtv.Subject, updateDay *string, episode *int, seas
 		result := Add(matched.Name, episode, seasonOverride, episodeOffset, displayName)
 		if result.Status == "success" || result.Status == "warning" {
 			_ = db.Conn.SaveBangumiLink(matched.Name, subject.ID)
+			SeedSubjectOverview(subject)
 			result.Message = fmt.Sprintf("%s (matched bgm.tv subject %d)", result.Message, subject.ID)
 			if result.Data == nil {
 				result.Data = map[string]any{}
@@ -318,6 +320,17 @@ func findSourceBangumi(names []string) *db.Bangumi {
 	return best
 }
 
+// usableUpdateDay reports whether a stored update day identifies a real
+// weekday. Placeholder values such as "" and "Unknown" are treated as missing.
+func usableUpdateDay(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "unknown", "未知", "none", "null":
+		return false
+	default:
+		return true
+	}
+}
+
 func addManualBgmTV(subject *bgmtv.Subject, updateDayOverride *string, episode *int, seasonOverride *int, episodeOffset *int, displayName *string) Result {
 	name := subject.PreferredName(config.Cfg.Lang)
 	if name == "" {
@@ -336,7 +349,13 @@ func addManualBgmTV(subject *bgmtv.Subject, updateDayOverride *string, episode *
 	} else {
 		updateDay = bgmtv.WeekdayForSubject(subject.ID)
 	}
-	if updateDay == "" {
+	if !usableUpdateDay(updateDay) {
+		// Older seasons can be missing from the current calendar. Their air date
+		// still tells us which weekday new episodes arrive, which keeps the
+		// subscription visible in 放送日历.
+		updateDay = bgmtv.WeekdayForDate(subject.Date)
+	}
+	if !usableUpdateDay(updateDay) {
 		updateDay = "Unknown"
 	}
 	cover := subject.CoverURL()
@@ -373,12 +392,16 @@ func addManualBgmTV(subject *bgmtv.Subject, updateDayOverride *string, episode *
 			BangumiName: name,
 			Episodes:    map[int]bool{},
 			Status:      db.FollowedStatusFollowed,
+			UpdatedTime: time.Now().Unix(),
 			Season:      resolvedSeason,
 			DisplayName: resolvedDisplay,
 		}
 	} else {
 		reactivated = followed.Status != db.FollowedStatusFollowed
 		followed.Status = db.FollowedStatusFollowed
+		if reactivated {
+			followed.UpdatedTime = time.Now().Unix()
+		}
 		if followed.Season == 0 {
 			followed.Season = resolvedSeason
 		}
@@ -405,6 +428,7 @@ func addManualBgmTV(subject *bgmtv.Subject, updateDayOverride *string, episode *
 			ForeignURL:  subject.URL,
 			UpdatedTime: time.Now().Unix(),
 		})
+		SeedSubjectOverview(subject)
 		if coverNeedsDownload(cover) {
 			utils.DownloadCover([]string{cover})
 		}
@@ -449,6 +473,7 @@ func addManualBgmTV(subject *bgmtv.Subject, updateDayOverride *string, episode *
 		return Result{Status: "error", Message: err.Error()}
 	}
 	_ = db.Conn.SaveBangumiLink(name, subject.ID)
+	SeedSubjectOverview(subject)
 	if coverNeedsDownload(cover) {
 		utils.DownloadCover([]string{cover})
 	}
@@ -1291,8 +1316,15 @@ func Update(names []string, withDownload bool, notIgnore bool) error {
 			continue
 		}
 		if !withDownload {
+			changed := false
 			for _, e := range all {
+				if !following.Episodes[e.Episode] {
+					changed = true
+				}
 				following.Episodes[e.Episode] = true
+			}
+			if changed {
+				following.UpdatedTime = time.Now().Unix()
 			}
 			_ = db.Conn.SaveFollowed(following)
 		} else {

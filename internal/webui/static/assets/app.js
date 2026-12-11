@@ -210,6 +210,20 @@
     return "";
   }
 
+  // Comment avatars and [img] attachments come from many hosts. Route remote
+  // images through the backend proxy so they still load on networks where the
+  // original host is slow or blocked, and keep the original URL as a fallback.
+  function commentImageURL(value) {
+    let raw = String(value == null ? "" : value).trim();
+    if (!raw) return "";
+    if (raw.startsWith("//")) raw = "https:" + raw;
+    const bangumi = proxyImageURL(raw);
+    if (bangumi) return bangumi;
+    if (/^https?:\/\//i.test(raw)) return `/api/image?remote=1&url=${encodeURIComponent(raw)}`;
+    if (raw.startsWith("/")) return raw;
+    return "";
+  }
+
   function localCoverURL(value) {
     if (!value) return "";
     let raw = String(value).trim();
@@ -1636,7 +1650,7 @@
       state.version = payload.version || state.version;
       document.getElementById("app-version").textContent = `uani ${state.version}`;
       const next = Array.isArray(payload.data) ? payload.data : [];
-      const same = JSON.stringify(next.map((x) => [x.id, x.bangumi_name, x.episode, x.status, x.downloaded, x.downloaded_count, x.collection_type, x.cover])) === JSON.stringify(state.subscriptions.map((x) => [x.id, x.bangumi_name, x.episode, x.status, x.downloaded, x.downloaded_count, x.collection_type, x.cover]));
+      const same = JSON.stringify(next.map((x) => [x.id, x.bangumi_name, x.episode, x.status, x.downloaded, x.downloaded_count, x.collection_type, x.cover, x.updated_time, x.recent_time, x.airing, x.completed, x.total_episodes, x.aired_episodes])) === JSON.stringify(state.subscriptions.map((x) => [x.id, x.bangumi_name, x.episode, x.status, x.downloaded, x.downloaded_count, x.collection_type, x.cover, x.updated_time, x.recent_time, x.airing, x.completed, x.total_episodes, x.aired_episodes]));
       state.subscriptions = next;
       if (!same) renderSubscriptionList();
     }).catch(() => {});
@@ -1652,6 +1666,49 @@
       ...Object.keys(item.player || {}),
     ];
     return new Set(source.map(Number).filter((value) => value > 0)).size;
+  }
+
+  // Progress shown on the card cover while a subscription is still airing.
+  // The air-date estimate is capped by the total episode count and by the
+  // highest actually recorded episode, which fixes stale values such as
+  // "连载至 168" for a show that only has a dozen episodes.
+  function subscriptionRecentTime(item) {
+    return Number(item && item.recent_time) || Number(item && item.updated_time) || 0;
+  }
+
+  function subscriptionAiringProgress(item) {
+    // Every subscription that has not finished airing should show the same
+    // progress badge. It must not depend on the show being in the current
+    // season's 时间表, otherwise long-running or off-season shows silently lose
+    // their "更新中" progress. Script entries expose no completed flag, so they
+    // stay unchanged.
+    if (!item || item.completed !== false || Number(item.collection_type || 3) === 2) return null;
+    const total = Number(item.total_episodes) || 0;
+    const recorded = Math.max(
+      Number(item.episode) || 0,
+      ...(Array.isArray(item.episodes) ? item.episodes.map((episode) => Number(episode) || 0) : []),
+      ...(Array.isArray(item.kazumi_episodes) ? item.kazumi_episodes.map((episode) => Number(episode) || 0) : []),
+      ...Object.keys(item.player || {}).map((episode) => Number(episode) || 0),
+    );
+    let aired = Number(item.aired_episodes) || 0;
+    if (aired <= 0) aired = recorded > 0 ? recorded : (total > 0 ? estimateAiredEpisodes(item.air_date, total) : 0);
+    if (aired > 0) aired = Math.max(aired, recorded);
+    if (total > 0) aired = Math.min(total, Math.max(0, aired));
+    return { aired, total };
+  }
+
+  function subscriptionUpdateDay(item) {
+    const day = item && item.update_day ? dayName(item.update_day) : "";
+    return day && day !== "未知" ? day : "";
+  }
+
+  function subscriptionProgressLabel(progress, item) {
+    if (!progress) return "";
+    let text = "更新中";
+    if (progress.total > 0) text = `更新中 ${progress.aired}/${progress.total} 话`;
+    else if (progress.aired > 0) text = `更新至 ${progress.aired} 话`;
+    const day = subscriptionUpdateDay(item);
+    return day ? `${text} · ${day}` : text;
   }
 
   function subscriptionStatusLabel(item) {
@@ -1777,7 +1834,15 @@
       if (sort === "title") diff = titleOf(a).localeCompare(titleOf(b), "zh-CN");
       else if (sort === "episode") diff = Number(b.episode || 0) - Number(a.episode || 0);
       else if (sort === "downloaded") diff = subscriptionCollectedCount(b) - subscriptionCollectedCount(a);
-      else diff = Number(b.updated_time || 0) - Number(a.updated_time || 0);
+      else {
+        // Keep 更新中 shows above 已完结 ones. A finished show must never
+        // outrank a still-airing subscription just because it has a newer
+        // local timestamp or a usable air date.
+        const aDone = a.completed === true;
+        const bDone = b.completed === true;
+        if (aDone !== bDone) diff = aDone ? 1 : -1;
+        else diff = subscriptionRecentTime(b) - subscriptionRecentTime(a);
+      }
       return diff || titleOf(a).localeCompare(titleOf(b), "zh-CN");
     });
   }
@@ -1793,6 +1858,7 @@
     const name = item.bangumi_name || item.display_name || "";
     const cover = coverURL(item.cover);
     const count = subscriptionCollectedCount(item);
+    const progress = subscriptionAiringProgress(item);
     const weekday = item.update_day ? dayName(item.update_day) : "";
     const meta = [
       weekday,
@@ -1811,6 +1877,7 @@
           <div class="collect-foot">
             ${collectStatusButton(item)}
             ${Number(item.status) === 2 ? '<span class="badge good">有更新</span>' : ""}
+            ${progress ? `<span class="badge good" title="${esc(subscriptionProgressLabel(progress, item))}">${esc(subscriptionProgressLabel(progress, item))}</span>` : ""}
             ${count ? `<span class="badge muted">已缓存 ${count} 集</span>` : ""}
             <span class="spacer"></span>
             ${item.downloaded ? `<button class="btn small primary" type="button" data-action="open-local-watch" data-id="${esc(item.id || "")}" data-name="${esc(name)}">开始观看</button>` : ""}
@@ -1823,8 +1890,10 @@
     const name = item.bangumi_name || item.display_name || "";
     const cover = coverURL(item.cover);
     const count = subscriptionCollectedCount(item);
-    const metaParts = [`EP ${Number(item.episode || 0)}`];
-    if ((state.subscriptionFilter || "all") === "all") metaParts.push(subscriptionStatusLabel(item));
+    const progress = subscriptionAiringProgress(item);
+    const progressLabel = subscriptionProgressLabel(progress, item);
+    const progressDay = subscriptionUpdateDay(item);
+    const progressPercent = progress && progress.total > 0 ? Math.round((progress.aired / progress.total) * 100) : 0;
     return `
       <article class="collect-card" data-action="open-show" data-id="${esc(item.id || name)}" data-card-index="${index}" role="button" tabindex="0">
         <div class="collect-card-cover">
@@ -1834,11 +1903,14 @@
             ${Number(item.status) === 2 ? '<span class="badge good">有更新</span>' : ""}
             ${count ? `<span class="badge good">已缓存 ${count} 集</span>` : ""}
           </div>
+          ${progress ? `<div class="collect-progress-overlay" title="${esc(progressLabel)}">
+            <span class="collect-progress-text"><strong>更新中</strong>${progress.total > 0 ? `<span>${progress.aired}/${progress.total} 话</span>` : progress.aired > 0 ? `<span>已更新 ${progress.aired} 话</span>` : ""}${progressDay ? `<span>${esc(progressDay)}</span>` : ""}</span>
+            ${progress.total > 0 ? `<span class="collect-progress-bar"><i style="width:${progressPercent}%"></i></span>` : ""}
+          </div>` : ""}
         </div>
         <div class="collect-card-foot">
           <div class="collect-card-text">
             <div class="collect-card-title">${esc(name)}</div>
-            <div class="collect-card-meta">${esc(metaParts.filter(Boolean).join(" · "))}</div>
           </div>
           ${collectStatusButton(item)}
         </div>
@@ -3590,6 +3662,7 @@
       picker: false,
       loading: false,
       subjectId: Number(context && context.subjectId) || 0,
+      lookupTried: false,
     };
     const panel = document.getElementById("player-comments");
     if (panel) panel.innerHTML = `<div class="player-empty muted small">打开「评论」标签后加载本集评论。</div>`;
@@ -3627,15 +3700,17 @@
   function bbImage(rawURL, title = "评论图片") {
     const url = bbSafeURL(rawURL);
     if (!url) return "";
-    const display = proxyImageURL(url) || url;
-    return `<span class="comment-media"><img class="comment-image" src="${esc(display)}" data-action="open-image" data-src="${esc(display)}" data-title="${esc(title || "评论图片")}" loading="lazy" referrerpolicy="no-referrer" alt="${esc(title || "评论图片")}" onerror="this.closest('.comment-media')?.remove()" /></span>`;
+    const display = commentImageURL(url) || url;
+    const fallback = display === url ? "" : url;
+    return `<span class="comment-media"><img class="comment-image" src="${esc(display)}" data-action="open-image" data-src="${esc(display)}" data-title="${esc(title || "评论图片")}" ${fallback ? `data-fallback="${esc(fallback)}"` : ""} loading="lazy" referrerpolicy="no-referrer" alt="${esc(title || "评论图片")}" onerror="if(this.dataset.fallback){this.src=this.dataset.fallback;this.removeAttribute('data-fallback')}else{this.closest('.comment-media')?.remove()}" /></span>`;
   }
 
   function bbText(chunk) {
+    const emote = (src) => `<img class="comment-emote" src="${esc(commentImageURL(src) || src)}" loading="lazy" referrerpolicy="no-referrer" alt="" onerror="this.remove()" />`;
     return esc(chunk)
-      .replace(/\((bgm|BGM)(\d{1,3})\)/g, (_, _tag, id) => `<img class="comment-emote" src="https://lain.bgm.tv/img/smiles/bgm/${esc(id)}.png" loading="lazy" referrerpolicy="no-referrer" alt="" onerror="this.remove()" />`)
-      .replace(/\((tv|TV)(\d{1,3})\)/g, (_, _tag, id) => `<img class="comment-emote" src="https://lain.bgm.tv/img/smiles/tv/${esc(id)}.gif" loading="lazy" referrerpolicy="no-referrer" alt="" onerror="this.remove()" />`)
-      .replace(/\((musume_)(\d{1,3})\)/gi, (_, _tag, id) => `<img class="comment-emote" src="https://lain.bgm.tv/img/smiles/musume/musume_${esc(id)}.gif" loading="lazy" referrerpolicy="no-referrer" alt="" onerror="this.remove()" />`);
+      .replace(/\((bgm|BGM)(\d{1,3})\)/g, (_, _tag, id) => emote(`https://lain.bgm.tv/img/smiles/bgm/${id}.png`))
+      .replace(/\((tv|TV)(\d{1,3})\)/g, (_, _tag, id) => emote(`https://lain.bgm.tv/img/smiles/tv/${id}.gif`))
+      .replace(/\((musume_)(\d{1,3})\)/gi, (_, _tag, id) => emote(`https://lain.bgm.tv/img/smiles/musume/musume_${id}.gif`));
   }
 
   function bbFindClose(text, start, name) {
@@ -3773,9 +3848,12 @@
 
   function commentAvatar(item) {
     const user = (item && item.user) || {};
-    const cover = coverURL(user.cover || user.avatar || "");
+    const raw = user.cover || user.avatar || "";
+    const direct = coverURL(raw);
+    const cover = commentImageURL(raw) || direct;
     if (cover) {
-      return `<img class="avatar" src="${esc(cover)}" referrerpolicy="no-referrer" loading="lazy" alt="" onerror="this.style.display='none'" />`;
+      const fallback = direct && direct !== cover ? direct : "";
+      return `<img class="avatar" src="${esc(cover)}" ${fallback ? `data-fallback="${esc(fallback)}"` : ""} referrerpolicy="no-referrer" loading="lazy" alt="" onerror="if(this.dataset.fallback){this.src=this.dataset.fallback;this.removeAttribute('data-fallback')}else{this.style.display='none'}" />`;
     }
     return `<div class="avatar avatar-fallback">${esc(commentUser(user).slice(0, 1) || "?")}</div>`;
   }
@@ -3866,7 +3944,25 @@
     const context = state.playerContext;
     if (!context) return;
     const data = state.playerComments;
-    const subjectId = Number(context.subjectId) || Number(data.subjectId) || 0;
+    let subjectId = Number(context.subjectId) || Number(data.subjectId) || 0;
+    // History entries and the plain online source popup do not always carry a
+    // subject id. Resolve it from the local name links before giving up so the
+    // 评论 tab (avatars, images and text) still works while an external player
+    // page is embedded.
+    if (!subjectId && !data.lookupTried) {
+      data.lookupTried = true;
+      const lookupName = String(context.displayName || context.name || "").trim();
+      if (lookupName) {
+        try {
+          const found = await api(`/api/kazumi/lookup?name=${encodeURIComponent(lookupName)}&local=1`, { timeout: 4000 });
+          subjectId = Number(found && found.subject_id) || 0;
+          if (subjectId > 0) {
+            context.subjectId = subjectId;
+            if (state.watch) state.watch.subjectId = subjectId;
+          }
+        } catch (_) {}
+      }
+    }
     const episode = Math.max(1, Math.floor(Number(context.episode) || Number(data.episode) || 1));
     data.subjectId = subjectId;
     if (!subjectId) {
@@ -4403,9 +4499,11 @@
   async function cacheFollowed() {
     showLoading("正在下载追番完整信息…");
     try {
-      const payload = await api("/api/admin/bangumi/cache", { method: "POST", body: { refresh: false }, admin: true });
+      // Force a refresh so stale total/completion weekdays are corrected, not
+      // only caches that are still missing a section.
+      const payload = await api("/api/admin/bangumi/cache", { method: "POST", body: { refresh: true }, admin: true });
       toast(payload.message || "追番信息更新完成", "good");
-      await renderSubscriptions();
+      await renderSubscriptions(true);
     } finally {
       hideLoading();
     }
@@ -6474,19 +6572,13 @@
       const key = `${tag}|`;
       const existing = state.recommend.cache[key];
       if (existing && existing.subjects && existing.subjects.length >= subjects.length) continue;
-      // Tag results are one-shot (the upstream tag endpoint has no stable
-      // pagination); the default "热门番组" list keeps loading more on demand.
-      const tagExhausted = tag !== "";
-      state.recommend.cache[key] = { at: Date.now(), subjects: subjects.slice(), exhausted: tagExhausted };
+      // The warmed payload is only the first page. Keep the category open for
+      // infinite scroll so switching to 日常 / 原创 / ... can keep loading
+      // more entries from the network just like 热门番组.
+      state.recommend.cache[key] = { at: Date.now(), subjects: subjects.slice(), exhausted: false };
       if (!state.recommend.query && tag === (state.recommend.tag || "")) {
         current = state.recommend.subjects = subjects.slice();
-        state.recommend.exhausted = tagExhausted;
-        // A slow network request for a one-shot tag is now unnecessary. The
-        // popular list keeps its request so infinite scroll can continue.
-        if (tagExhausted && recommendAbort) {
-          try { recommendAbort.abort(); } catch (_) {}
-          recommendAbort = null;
-        }
+        state.recommend.exhausted = false;
       }
     }
     if (current) {
@@ -6595,7 +6687,9 @@
     }
     if (requestId !== recommendRequestId || state.route !== "recommend") return;
     const items = (payload.subjects || []).slice();
-    state.recommend.exhausted = !!tag || !!keyword || items.length === 0;
+    // Tag categories paginate through the network too. Only an empty page or
+    // an active keyword search marks the list as finished.
+    state.recommend.exhausted = !!keyword || items.length === 0;
     state.recommend.cache[cacheKey] = { at: Date.now(), subjects: items, exhausted: state.recommend.exhausted };
     state.recommend.subjects = items;
     preloadCovers(state.recommend.subjects);
@@ -6623,17 +6717,20 @@
 
   async function loadMoreRecommendations() {
     if (state.recommend.loadingMore) return;
-    if (state.recommend.tag || state.recommend.query || state.recommend.exhausted) return;
+    if (state.recommend.query || state.recommend.exhausted) return;
     if (!state.recommend.subjects.length) return;
     state.recommend.loadingMore = true;
     updateRecommendMore();
     const before = state.recommend.subjects.length;
     const epoch = recommendRequestId;
+    const tag = state.recommend.tag || "";
+    const keyword = state.recommend.query || "";
+    const cacheKey = `${tag}|${keyword}`;
     try {
-      const payload = await api(`/api/kazumi/recommend?limit=24&offset=${before}&tag=&keyword=`, { timeout: 12000 });
+      const payload = await api(`/api/kazumi/recommend?limit=24&offset=${before}&tag=${encodeURIComponent(tag)}&keyword=${encodeURIComponent(keyword)}`, { timeout: 12000 });
       // A category change or a new search while this page was in flight means
       // these entries no longer belong in the grid.
-      if (state.route !== "recommend" || epoch !== recommendRequestId || state.recommend.tag || state.recommend.query) return;
+      if (state.route !== "recommend" || epoch !== recommendRequestId || (state.recommend.tag || "") !== tag || (state.recommend.query || "") !== keyword) return;
       const incoming = Array.isArray(payload.subjects) ? payload.subjects : [];
       const seen = new Set(state.recommend.subjects.map((item) => Number(item.id)));
       const fresh = incoming.filter((item) => !seen.has(Number(item.id)));
@@ -6641,7 +6738,7 @@
         state.recommend.exhausted = true;
       } else {
         state.recommend.subjects = state.recommend.subjects.concat(fresh);
-        state.recommend.cache["|"] = { at: Date.now(), subjects: state.recommend.subjects.slice(), exhausted: false };
+        state.recommend.cache[cacheKey] = { at: Date.now(), subjects: state.recommend.subjects.slice(), exhausted: false };
         preloadCovers(fresh);
         const grid = document.getElementById("recommend-grid");
         if (grid) {
@@ -6667,7 +6764,7 @@
     const slot = document.getElementById("recommend-more");
     if (!slot) return;
     const s = state.recommend;
-    if (!s.subjects.length || s.tag || s.query) {
+    if (!s.subjects.length || s.query) {
       slot.innerHTML = "";
       return;
     }
@@ -6687,7 +6784,7 @@
     }
     const s = state.recommend;
     if (typeof IntersectionObserver !== "function") return;
-    if (!s.subjects.length || s.tag || s.query || s.exhausted || s.loadingMore) return;
+    if (!s.subjects.length || s.query || s.exhausted || s.loadingMore) return;
     const sentinel = document.getElementById("recommend-more");
     if (!sentinel) return;
     state.recommend.observer = new IntersectionObserver((entries) => {
@@ -7214,11 +7311,91 @@
     return /(\d+)\s*[话話集]\s*\/\s*(\d{4})[年-](\d{1,2})(?:[月-](\d{1,2}))?/.exec(String((subject && subject.info) || ""));
   }
 
+  function leadingInt(value) {
+    const match = /(\d+)/.exec(String(value || "").replace(/^[全共约約\s]+/, ""));
+    return match ? Number(match[1]) : 0;
+  }
+
   function detailEpisodeTotal(subject) {
     const explicit = Number(subject && subject.eps) || 0;
     if (explicit > 0) return explicit;
+    const fields = Array.isArray(subject && subject.info_fields) ? subject.info_fields : [];
+    for (const field of fields) {
+      const key = String((field && (field.key || field.Key)) || "");
+      if (!/(话数|話數|集数|集數)/.test(key)) continue;
+      const value = leadingInt(field.value || field.Value);
+      if (value > 0) return value;
+    }
+    const info = String((subject && subject.info) || "");
+    const fieldMatch = /(?:话数|話數|集数|集數)\s*[:：=]\s*([^\n]+)/.exec(info);
+    if (fieldMatch) {
+      const value = leadingInt(fieldMatch[1]);
+      if (value > 0) return value;
+    }
     const match = detailInfoMatch(subject || {});
     return match ? Number(match[1]) || 0 : 0;
+  }
+
+  function detailRecordedEpisode(local) {
+    return Math.max(
+      Number(local && local.episode) || 0,
+      ...(Array.isArray(local && local.episodes) ? local.episodes.map((episode) => Number(episode) || 0) : []),
+    );
+  }
+
+  // A date-only estimate grows forever for shows without a known total and can
+  // produce values like "连载至 168". Prefer the actual recorded episode in
+  // that case, and cap the estimate by the total whenever it is known.
+  function detailDatePassed(value) {
+    const match = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(String(value || ""));
+    if (!match) return false;
+    const now = new Date();
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    const date = `${match[1]}-${String(Number(match[2])).padStart(2, "0")}-${String(Number(match[3])).padStart(2, "0")}`;
+    return date <= today;
+  }
+
+  function detailAiringProgress(subject, local, episodeData) {
+    const total = detailEpisodeTotal(subject) || Number(subject && subject.total_episodes) || 0;
+    const recorded = detailRecordedEpisode(local);
+    let aired = Number(subject && subject.aired_episodes) || 0;
+    let completed = !!(subject && subject.completed === true) || Number(subject && subject.collection_type) === 2;
+    let exact = false;
+    // 选集 uses the real episode list. When every scheduled episode has an air
+    // date in the past, the show is finished even if only one local/downloaded
+    // episode was recorded. This keeps old completed shows from showing
+    // "连载至 1 · 全 12 话" forever.
+    const data = episodeData || (state.detail && state.detail.episodes) || null;
+    if (data && data.loaded && !data.error && Array.isArray(data.items) && data.items.length && total > 0) {
+      const ctx = detailEpisodeContext();
+      let airedFromAPI = 0;
+      let allAired = true;
+      for (let ep = 1; ep <= total; ep += 1) {
+        const info = ctx.apiMap.get(ep);
+        if (!info || !detailEpisodeIsAired(info, ep, ctx)) {
+          allAired = false;
+          continue;
+        }
+        airedFromAPI = ep;
+      }
+      aired = Math.max(aired, recorded, airedFromAPI);
+      completed = completed || allAired;
+      exact = true;
+    }
+    if (!exact) {
+      const estimated = estimateAiredEpisodes(detailAirDate(subject), total);
+      const airing = !!(subject && subject.airing === true);
+      if (aired <= 0) aired = recorded > 0 ? recorded : estimated;
+      else aired = Math.max(aired, recorded);
+      // A show listed in the current-season 时间表 is still airing even when
+      // the date estimate has reached the planned total.
+      if (!completed && !airing && subject && detailDatePassed(subject.end_date)) completed = true;
+      if (!completed && !airing && total > 0 && aired >= total) completed = true;
+    }
+    if (total > 0) aired = Math.min(total, Math.max(0, aired));
+    else aired = recorded;
+    if (completed && total > 0) aired = total;
+    return { aired, total, recorded, completed };
   }
 
   function detailAirDate(subject) {
@@ -7227,6 +7404,16 @@
     const match = detailInfoMatch(subject || {});
     if (!match) return "";
     return `${match[2]}-${match[3]}${match[4] ? `-${match[4]}` : ""}`;
+  }
+
+  function detailUpdateDayLabel(subject, local) {
+    const direct = local && local.update_day ? dayName(local.update_day) : "";
+    if (direct && direct !== "未知") return direct;
+    const match = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(detailAirDate(subject));
+    if (!match) return "";
+    const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+    if (Number.isNaN(date.getTime())) return "";
+    return dayName(["sun", "mon", "tue", "wed", "thu", "fri", "sat"][date.getDay()]);
   }
 
   function estimateAiredEpisodes(dateStr, total) {
@@ -7343,12 +7530,20 @@
       : !local.bangumi_name
         ? openListLine
         : "";
-    const airedEpisodes = estimateAiredEpisodes(airDate, totalEpisodes);
-    const airingBits = [];
-    if (airDate && airedEpisodes > 0) airingBits.push(`连载至 ${airedEpisodes}`);
-    if (totalEpisodes > 0) airingBits.push(`全 ${totalEpisodes} 话`);
-    if (local.bangumi_name && local.update_day) airingBits.push(`更新日 ${dayName(local.update_day)}`);
-    const airingText = airingBits.join(" · ");
+    const airing = detailAiringProgress(subject, local);
+    const airedEpisodes = airing.aired;
+    const completed = airing.completed;
+    const updateDay = detailUpdateDayLabel(subject, local);
+    let airingText = "";
+    if (completed) {
+      airingText = totalEpisodes > 0 ? `全${totalEpisodes}话 已完结` : "已完结";
+    } else {
+      const airingBits = [];
+      if (totalEpisodes > 0 && airedEpisodes > 0) airingBits.push(`${airedEpisodes}/${totalEpisodes}`);
+      else if (airedEpisodes > 0) airingBits.push(`连载至 ${airedEpisodes} 话`);
+      if (updateDay) airingBits.push(updateDay);
+      if (airingBits.length) airingText = `更新中 ${airingBits.join(" · ")}`;
+    }
     const historyLine = detailHistorySummary(local);
     // Animeko-style collection button: one pill shows the current Bangumi
     // status and opens every status (plus 未追) in a compact popover. All
@@ -7523,11 +7718,12 @@
     }
     return `<div class="review-grid">${items.map((item) => {
       const name = item.user && (item.user.nickname || item.user.username) || "匿名";
+      const avatar = item.user && item.user.cover ? (commentImageURL(item.user.cover) || coverURL(item.user.cover)) : "";
       return `<article class="review-card fade-in">
         <div class="review-head">
           <div class="review-avatar-wrap">
             <div class="review-avatar-fallback">${esc(name.slice(0, 1))}</div>
-            ${item.user && item.user.cover ? `<img class="review-avatar" src="${esc(coverURL(item.user.cover))}" referrerpolicy="no-referrer" loading="lazy" data-action="open-image" data-src="${esc(coverURL(item.user.cover))}" data-title="${esc(name)}" alt="" onerror="this.style.display='none'" />` : ""}
+            ${avatar ? `<img class="review-avatar" src="${esc(avatar)}" referrerpolicy="no-referrer" loading="lazy" data-action="open-image" data-src="${esc(avatar)}" data-title="${esc(name)}" alt="" onerror="this.style.display='none'" />` : ""}
           </div>
           <div class="review-author">
             <div class="review-name">${esc(name)}</div>
@@ -7713,6 +7909,7 @@
           name: localName,
           cover: detailCover(),
           update_day: (local && local.update_day) || "",
+          air_date: subject.date || (local && local.date) || "",
           display_name: subject.name_cn || (local && local.display_name) || "",
         },
         admin: true,
@@ -8372,7 +8569,7 @@
       method: "POST",
       body: { keyword: name },
       admin: true,
-      timeout: 45000,
+      timeout: 15000,
     }).then((payload) => {
       const sources = Array.isArray(payload && payload.sources) ? payload.sources : [];
       if (!sources.length) return;
@@ -8386,7 +8583,7 @@
           method: "POST",
           body: { rule: item.rule, source: item.source },
           admin: true,
-          timeout: 45000,
+          timeout: 20000,
         }).then((payload) => {
           const roads = Array.isArray(payload && payload.roads) ? payload.roads : [];
           if (roads.length) detailWatchChapterCache.set(chapterKey, roads);
@@ -8534,6 +8731,7 @@
           name: localName,
           cover: subject.cover || local.cover || "",
           update_day: local.update_day || "",
+          air_date: subject.date || local.date || "",
           display_name: subject.name_cn || local.display_name || "",
         },
         admin: true,
@@ -8681,14 +8879,15 @@
     if (!silent) renderWatch();
     const keyword = String(name || "").trim();
     const normalizedKeyword = normalizeWatchName(keyword);
-    const limit = 4;
     let cursor = 0;
-    const workers = Array.from({ length: Math.min(limit, rules.length) }, async () => {
+    // Kazumi queries every installed plugin concurrently. The backend shares
+    // in-flight searches with the detail-page prefetch, so this stays cheap.
+    const workers = Array.from({ length: rules.length }, async () => {
       while (cursor < rules.length) {
         const index = cursor++;
         const rule = rules[index];
         try {
-          const result = await api("/api/admin/kazumi/search", { method: "POST", body: { rule, keyword }, admin: true });
+          const result = await api("/api/admin/kazumi/search", { method: "POST", body: { rule, keyword }, admin: true, timeout: 15000 });
           const items = Array.isArray(result.results) ? result.results : [];
           if (!items.length) {
             watch.sources.push({ rule, name: "", source: "", has_match: false, error: "无结果" });
@@ -8763,6 +8962,32 @@
     return best;
   }
 
+  // Every road that carries the requested episode. MacCMS sources such as
+  // 7sefun usually expose several player lines for the same episode: one line
+  // may only be a full web player page (often an ad wrapper), while another
+  // line is a direct mp4/m3u8. Keeping all matching roads lets the resolver
+  // prefer the direct stream instead of embedding an entire website in the
+  // video box, matching Kazumi's native playback behaviour.
+  function watchEpisodeCandidates(roads, episodeNumber, preferredRoad = -1) {
+    const list = Array.isArray(roads) ? roads : [];
+    const wanted = Math.floor(Number(episodeNumber) || 0);
+    const candidates = [];
+    list.forEach((road, roadIndex) => {
+      const urls = (road && road.urls) || [];
+      if (!urls.length) return;
+      const episodeIndex = wanted > 0 ? watchEpisodeIndexForNumber(road, wanted) : 0;
+      if (episodeIndex < 0) return;
+      candidates.push({
+        roadIndex,
+        episodeIndex,
+        count: urls.length,
+        preferred: roadIndex === Number(preferredRoad),
+      });
+    });
+    candidates.sort((a, b) => Number(b.preferred) - Number(a.preferred) || b.count - a.count || a.roadIndex - b.roadIndex);
+    return candidates;
+  }
+
   function watchEpisodeLabelForIndex(road, episodeIndex) {
     const rawName = ((road && road.names) || [])[episodeIndex] || "";
     return /第\s*\d+/.test(rawName) ? rawName : `第 ${formatEpisodeNumber(episodeIndex + 1)} 集`;
@@ -8778,6 +9003,24 @@
     });
     if (!payload || !payload.url) return null;
     return { url: payload.url, media: !!payload.media, episodeLabel: watchEpisodeLabelForIndex(road, episodeIndex) };
+  }
+
+  // Resolve an episode across every matching road. A direct media URL always
+  // wins; the first embeddable player page is kept as a fallback for rules
+  // that only offer a web player.
+  async function resolveWatchEpisodeRoads(source, roads, episodeNumber, preferredRoad = -1, options = {}) {
+    const limit = Math.max(1, Number(options.limit) || 6);
+    const candidates = watchEpisodeCandidates(roads, episodeNumber, preferredRoad).slice(0, limit);
+    let embed = null;
+    for (const candidate of candidates) {
+      const road = (Array.isArray(roads) ? roads[candidate.roadIndex] : null) || {};
+      const resolved = await resolveWatchSourceEpisode(source, road, candidate.episodeIndex).catch(() => null);
+      if (!resolved) continue;
+      const pick = { ...candidate, resolved };
+      if (resolved.media) return pick;
+      if (!embed) embed = pick;
+    }
+    return embed;
   }
 
   function sortedUsableWatchSources() {
@@ -8801,12 +9044,17 @@
       });
       const roads = payload.roads || [];
       if (!roads.length) return null;
-      const roadIndex = watchRoadIndexForEpisode(roads, episodeNumber);
-      if (roadIndex < 0) return null;
-      const road = roads[roadIndex];
-      const episodeIndex = watchEpisodeIndexForNumber(road, episodeNumber);
-      if (episodeIndex < 0) return null;
-      return { source: item, index, roads, roadIndex, episodeIndex };
+      const candidates = watchEpisodeCandidates(roads, episodeNumber);
+      if (!candidates.length) return null;
+      const first = candidates[0];
+      return {
+        source: item,
+        index,
+        roads,
+        roadIndex: first.roadIndex,
+        episodeIndex: first.episodeIndex,
+        candidates,
+      };
     };
 
     // Downloads only need the episode list; resolve the stream when the
@@ -8838,10 +9086,11 @@
       finalize(pick || null);
       return true;
     };
-    // Never let one slow rule (some sites take 30s to time out) block the
-    // whole pre-play page. Direct media wins; otherwise the first embeddable
-    // player page is used after a short grace period.
-    const overall = setTimeout(() => done(embedPick), 20000);
+    // Direct media always wins. Do not hand a web-player page to the video
+    // box while another source is still resolving a real mp4/m3u8 stream.
+    // The fallback is used only after every source finished (or the overall
+    // timeout), never on a short timer that can beat a slightly slower line.
+    const overall = setTimeout(() => done(embedPick), 12000);
 
     const probe = async (source) => {
       if (settled) return;
@@ -8861,23 +9110,27 @@
             try { options.onRoads(pick); } catch (_) {}
           }
         }
-        const road = pick.roads[pick.roadIndex] || {};
-        const resolved = await resolveWatchSourceEpisode(pick.source, road, pick.episodeIndex);
-        if (settled || !resolved) return;
-        if (resolved.media) {
-          if (done({ ...pick, resolved })) clearTimeout(overall);
+        // Try every player line of this source, not just the longest one.
+        // A direct stream on any line is much better than embedding a whole
+        // player website in the video box.
+        const best = await resolveWatchEpisodeRoads(pick.source, pick.roads, episodeNumber);
+        if (settled || !best) return;
+        const choice = { ...pick, roadIndex: best.roadIndex, episodeIndex: best.episodeIndex, resolved: best.resolved };
+        if (best.resolved.media) {
+          if (done(choice)) clearTimeout(overall);
         } else if (!embedPick) {
-          // A bare player page is a usable web-embed fallback, but give the
-          // other sources a moment to produce a direct stream first.
-          embedPick = { ...pick, resolved };
-          setTimeout(() => done(embedPick), 3000);
+          // Keep this web-player page only as the last resort. Other sources
+          // are still probing; the fallback is committed once they settle.
+          embedPick = choice;
         }
       } catch (_) {}
     };
 
-    const limit = Math.min(4, sources.length);
+    // Probe every usable source, matching Kazumi's source sheet. Limiting this
+    // pool to 4 could skip the only source with a direct stream and made the
+    // player fall back to an embedded website even though a video URL existed.
     let cursor = 0;
-    const workers = Array.from({ length: limit }, () => (async () => {
+    const workers = Array.from({ length: sources.length }, () => (async () => {
       while (!settled) {
         const index = cursor++;
         if (index >= sources.length) return;
@@ -8956,15 +9209,18 @@
         });
         const roads = payload.roads || [];
         if (!roads.length) continue;
-        const roadIndex = watchRoadIndexForEpisode(roads, targetEpisode);
-        if (roadIndex < 0) continue;
-        const road = roads[roadIndex];
-        const episodeIndex = watchEpisodeIndexForNumber(road, targetEpisode);
-        if (episodeIndex < 0) continue;
-        const resolved = await resolveWatchSourceEpisode(item, road, episodeIndex);
-        if (!resolved) continue;
-        const candidate = { item, index, roadIndex, episodeIndex, resolved, roads, road };
-        if (!resolved.media) {
+        const best = await resolveWatchEpisodeRoads(item, roads, targetEpisode);
+        if (!best) continue;
+        const candidate = {
+          item,
+          index,
+          roads,
+          roadIndex: best.roadIndex,
+          episodeIndex: best.episodeIndex,
+          resolved: best.resolved,
+          road: roads[best.roadIndex] || {},
+        };
+        if (!best.resolved.media) {
           if (!embedPick) embedPick = candidate;
           continue;
         }
@@ -9563,37 +9819,36 @@
     if (!item) throw new Error("请先选择来源");
     const road = state.watch.roads[roadIndex];
     if (!road) throw new Error("线路不存在");
-    const source = road.urls[episodeIndex];
-    const rawName = (road.names || [])[episodeIndex] || "";
-    const episodeLabel = /第\s*\d+/.test(rawName) ? rawName : `第 ${formatEpisodeNumber(episodeIndex + 1)} 集`;
-    const title = state.watch.name ? `${state.watch.name} · ${episodeLabel}` : episodeLabel;
+    const episodeNumber = Math.floor(Number(watchEpisodeNumber(road, episodeIndex)) || 0) || (Number(episodeIndex) + 1);
     showLoading("正在解析播放地址…");
-    let payload;
+    let pick = null;
     try {
-      payload = await api("/api/admin/kazumi/resolve", { method: "POST", body: { rule: item.rule, source }, admin: true });
+      // Probe the selected line first, then the other lines that carry this
+      // episode. MacCMS sources often put the direct stream on a secondary
+      // line while the first line is only a web player page.
+      pick = await resolveWatchEpisodeRoads(item, state.watch.roads, episodeNumber, roadIndex);
     } catch (err) {
       showNotice("解析失败", err.message || String(err), "bad");
       return;
     } finally {
       hideLoading();
     }
-    if (payload && payload.media && payload.url) {
-      try {
-        closeWatchDialog();
-        openPlayer(payload.url, title, true, onlinePlayerContext(roadIndex, episodeIndex, watchEpisodeNumber(road, episodeIndex)));
-        return;
-      } catch (_) {}
+    if (!pick || !pick.resolved || !pick.resolved.url) {
+      showNotice("无播放地址", "未解析到可用的视频地址，可返回列表尝试其他来源。", "warn");
+      return;
     }
-    if (payload && payload.url) {
-      try {
-        closeWatchDialog();
-        const context = onlinePlayerContext(roadIndex, episodeIndex, watchEpisodeNumber(road, episodeIndex));
-        context.embed = true;
-        openPlayer(payload.url, title, true, context);
-        return;
-      } catch (_) {}
+    const playedRoad = state.watch.roads[pick.roadIndex] || road;
+    const playedEpisode = watchEpisodeNumber(playedRoad, pick.episodeIndex);
+    const playedLabel = watchEpisodeLabelForIndex(playedRoad, pick.episodeIndex);
+    const playedTitle = state.watch.name ? `${state.watch.name} · ${playedLabel}` : playedLabel;
+    try {
+      closeWatchDialog();
+      const context = onlinePlayerContext(pick.roadIndex, pick.episodeIndex, playedEpisode);
+      context.embed = !pick.resolved.media;
+      openPlayer(pick.resolved.url, playedTitle, true, context);
+    } catch (_) {
+      showNotice("播放失败", "无法打开播放器，请重试或选择其他来源。", "bad");
     }
-    showNotice("无播放地址", "未解析到可用的视频地址，可返回列表尝试其他来源。", "warn");
   }
 
   async function switchWatchSource(index, options = {}) {
@@ -10284,6 +10539,7 @@
           name: localName,
           cover: detailCover(),
           update_day: local.update_day || "",
+          air_date: subject.date || local.date || "",
           display_name: subject.name_cn || local.display_name || "",
           aliases: names.slice(1),
         },

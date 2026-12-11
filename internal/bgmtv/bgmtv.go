@@ -924,10 +924,48 @@ func FetchRecommended(limit, offset int, tag string) ([]Subject, error) {
 	if offset < 0 {
 		offset = 0
 	}
-	var raw json.RawMessage
-	if err := getJSON(recommendAPIURL(limit, offset, tag), &raw); err != nil {
-		return nil, err
+	var lastErr error
+	for _, rawURL := range recommendAPIURLs(limit, offset, tag) {
+		var raw json.RawMessage
+		if err := getJSON(rawURL, &raw); err != nil {
+			lastErr = err
+			continue
+		}
+		subjects, err := parseRecommended(raw)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if len(subjects) > 0 || tag == "" {
+			return subjects, nil
+		}
 	}
+	if tag != "" {
+		// The popular mirror may be unavailable while the regular Bangumi
+		// search mirrors still work. Tag + rank search keeps category pages
+		// usable (and paginated) in that case.
+		minRank := 1
+		subjects, err := SearchSubjectsFiltered(SubjectSearchOptions{
+			Offset:  offset,
+			Limit:   limit,
+			Sort:    "rank",
+			Tags:    []string{tag},
+			RankMin: &minRank,
+		})
+		if err == nil && len(subjects) > 0 {
+			return subjects, nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("no recommendation endpoint available")
+}
+
+func parseRecommended(raw json.RawMessage) ([]Subject, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	var items []json.RawMessage
 	if strings.HasPrefix(trimmed, "[") {
@@ -962,29 +1000,68 @@ func FetchRecommended(limit, offset int, tag string) ([]Subject, error) {
 	return out, nil
 }
 
-func recommendAPIURL(limit, offset int, tag string) string {
-	query := url.Values{}
+// recommendAPIURLs returns every network route that can serve the requested
+// recommendation page. The official next.bgm.tv trending endpoint has no tag
+// filter, so categories such as 日常 / 原创 must use the Kazumi popular mirror
+// (which supports limit/offset/tag pagination) even when 番剧条目加速 is set
+// to direct or ECH. The remaining routes are fallbacks for 热门番组.
+func recommendAPIURLs(limit, offset int, tag string) []string {
 	if !isPublicAPIBase() {
+		query := url.Values{}
 		query.Set("limit", strconv.Itoa(limit))
 		query.Set("offset", strconv.Itoa(offset))
 		if tag != "" {
 			query.Set("tag", tag)
 		}
-		return strings.TrimRight(APIBase, "/") + "/recommend?" + query.Encode()
+		return []string{strings.TrimRight(APIBase, "/") + "/recommend?" + query.Encode()}
+	}
+
+	mirrorQuery := url.Values{}
+	mirrorQuery.Set("limit", strconv.Itoa(limit))
+	mirrorQuery.Set("offset", strconv.Itoa(offset))
+	if tag != "" {
+		mirrorQuery.Set("tag", tag)
+	}
+	mirrorURL := "https://api.kazumi.fyi/kazumi/v1/popular/subjects?" + mirrorQuery.Encode()
+
+	trendQuery := url.Values{}
+	trendQuery.Set("type", "2")
+	trendQuery.Set("limit", strconv.Itoa(limit))
+	trendQuery.Set("offset", strconv.Itoa(offset))
+	trendURLs := []string{
+		"https://next.bgm.tv/p1/trending/subjects?" + trendQuery.Encode(),
+		"https://next.bangumi.lat/p1/trending/subjects?" + trendQuery.Encode(),
+	}
+
+	if tag != "" {
+		// Tag filtering is only available from the mirror popular endpoint.
+		return []string{mirrorURL}
 	}
 	mode, _ := kazumi.NormalizeBangumiAcceleration(config.Cfg.Kazumi.BangumiAcceleration)
+	urls := make([]string, 0, 3)
 	if mode == kazumi.BangumiAccelerationMirror {
-		query.Set("limit", strconv.Itoa(limit))
-		query.Set("offset", strconv.Itoa(offset))
-		if tag != "" {
-			query.Set("tag", tag)
-		}
-		return "https://api.kazumi.fyi/kazumi/v1/popular/subjects?" + query.Encode()
+		urls = append(urls, mirrorURL)
 	}
-	query.Set("type", "2")
-	query.Set("limit", strconv.Itoa(limit))
-	query.Set("offset", strconv.Itoa(offset))
-	return "https://next.bgm.tv/p1/trending/subjects?" + query.Encode()
+	urls = append(urls, trendURLs...)
+	urls = append(urls, mirrorURL)
+	seen := map[string]bool{}
+	out := make([]string, 0, len(urls))
+	for _, rawURL := range urls {
+		if seen[rawURL] {
+			continue
+		}
+		seen[rawURL] = true
+		out = append(out, rawURL)
+	}
+	return out
+}
+
+func recommendAPIURL(limit, offset int, tag string) string {
+	urls := recommendAPIURLs(limit, offset, tag)
+	if len(urls) == 0 {
+		return ""
+	}
+	return urls[0]
 }
 
 func normalizeSubject(subject *Subject) {
@@ -1096,7 +1173,12 @@ func FetchComments(id, offset, limit int) (*CommentPage, error) {
 				timeout = 6500 * time.Millisecond
 			}
 			var raw json.RawMessage
-			if err := getJSONDirectTimeout(rawURL, &raw, timeout); err != nil {
+			// Official hosts (next.bgm.tv / api.bgm.tv) are often unreachable
+			// with plain TLS in mainland networks but work through the ECH
+			// transport used by episode comments. Using the direct client here
+			// made the detail 吐槽 tab fail while the player's episode comments
+			// still loaded.
+			if err := getJSONTimeout(rawURL, &raw, timeout); err != nil {
 				results <- result{err: err}
 				return
 			}
@@ -1698,6 +1780,182 @@ func WeekdayForSubject(subjectID int) string {
 		}
 	}
 	return ""
+}
+
+// WeekdayForDate derives the broadcast weekday from a subject air date. Weekly
+// anime keeps the same weekday after the first episode, so this is a reliable
+// fallback when the subject is missing from the current calendar (for example
+// an older season that is still being followed).
+func WeekdayForDate(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	for _, layout := range []string{"2006-01-02", "2006-1-2", "2006/01/02", "2006/1/2"} {
+		if date, err := time.Parse(layout, value); err == nil {
+			return normalizeWeekday(date.Weekday().String())
+		}
+	}
+	return ""
+}
+
+// subjectDatePattern accepts both the API's ISO date and the infobox's Chinese
+// date forms ("2011-09-23", "2011/9/23", "2011年9月23日").
+var subjectDatePattern = regexp.MustCompile(`(\d{4})\s*[-/年]\s*(\d{1,2})(?:\s*[-/月]\s*(\d{1,2}))?`)
+
+// ParseSubjectDate extracts the first date from an infobox value.
+func ParseSubjectDate(value string) (time.Time, bool) {
+	match := subjectDatePattern.FindStringSubmatch(strings.TrimSpace(value))
+	if match == nil {
+		return time.Time{}, false
+	}
+	year, _ := strconv.Atoi(match[1])
+	month, _ := strconv.Atoi(match[2])
+	day := 1
+	if match[3] != "" {
+		day, _ = strconv.Atoi(match[3])
+	}
+	if year <= 0 || month < 1 || month > 12 || day < 1 || day > 31 {
+		return time.Time{}, false
+	}
+	return time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.Local), true
+}
+
+// InfoEpisodeTotal reads the planned episode count from an infobox.
+func InfoEpisodeTotal(info string) int {
+	for _, field := range ParseSubjectInfo(info) {
+		if !isEpisodeCountKey(field.Key) {
+			continue
+		}
+		if value := leadingDigits(field.Value); value > 0 {
+			return value
+		}
+	}
+	return 0
+}
+
+// InfoEndDate reads the broadcast end date from an infobox. A missing field is
+// normal for still-airing shows; an empty result means the end is unknown.
+func InfoEndDate(info string) string {
+	for _, field := range ParseSubjectInfo(info) {
+		key := strings.TrimSpace(field.Key)
+		if !strings.Contains(key, "结束") && !strings.Contains(key, "結束") {
+			continue
+		}
+		if date, ok := ParseSubjectDate(field.Value); ok {
+			return date.Format("2006-01-02")
+		}
+	}
+	return ""
+}
+
+// SubjectEpisodeTotal returns the number of planned episodes for a subject.
+func SubjectEpisodeTotal(subject *Subject) int {
+	if subject == nil {
+		return 0
+	}
+	if subject.Eps > 0 {
+		return subject.Eps
+	}
+	return InfoEpisodeTotal(subject.Info)
+}
+
+// SubjectEndDate returns the normalized broadcast end date, if known.
+func SubjectEndDate(subject *Subject) string {
+	if subject == nil {
+		return ""
+	}
+	return InfoEndDate(subject.Info)
+}
+
+// EstimateAiredEpisodes estimates how many weekly episodes have aired from the
+// first episode date. The result is capped by total when it is known.
+func EstimateAiredEpisodes(dateStr string, total int, now time.Time) int {
+	start, ok := ParseSubjectDate(dateStr)
+	if !ok {
+		return 0
+	}
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	if start.After(today) {
+		return 0
+	}
+	weeks := int(today.Sub(start).Hours()/(7*24)) + 1
+	if weeks < 0 {
+		weeks = 0
+	}
+	if total > 0 && weeks > total {
+		weeks = total
+	}
+	return weeks
+}
+
+// SubjectAiredEpisodes returns how many episodes have aired according to the
+// known end date or, failing that, the weekly broadcast date.
+func SubjectAiredEpisodes(subject *Subject, now time.Time) int {
+	if subject == nil {
+		return 0
+	}
+	total := SubjectEpisodeTotal(subject)
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	if end, ok := ParseSubjectDate(SubjectEndDate(subject)); ok && !end.After(today) {
+		if total > 0 {
+			return total
+		}
+	}
+	return EstimateAiredEpisodes(subject.Date, total, now)
+}
+
+// SubjectCompleted reports whether every planned episode has aired. An
+// explicit broadcast end date wins; otherwise the weekly schedule estimate is
+// capped by the planned episode count.
+func SubjectCompleted(subject *Subject, now time.Time) bool {
+	if subject == nil {
+		return false
+	}
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	if end, ok := ParseSubjectDate(SubjectEndDate(subject)); ok {
+		return !end.After(today)
+	}
+	total := SubjectEpisodeTotal(subject)
+	if total <= 0 {
+		return false
+	}
+	return SubjectAiredEpisodes(subject, now) >= total
+}
+
+func isEpisodeCountKey(key string) bool {
+	key = strings.ToLower(strings.TrimSpace(key))
+	for _, token := range []string{"话数", "話數", "集数", "集數"} {
+		if strings.Contains(key, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func leadingDigits(value string) int {
+	value = strings.TrimSpace(value)
+	value = strings.TrimLeft(value, "全共约約")
+	value = strings.TrimSpace(value)
+	start := -1
+	for index, r := range value {
+		if r >= '0' && r <= '9' {
+			start = index
+			break
+		}
+		if r != ' ' && r != '\t' {
+			return 0
+		}
+	}
+	if start < 0 {
+		return 0
+	}
+	end := start
+	for end < len(value) && value[end] >= '0' && value[end] <= '9' {
+		end++
+	}
+	n, _ := strconv.Atoi(value[start:end])
+	return n
 }
 
 // PreferredName returns the Chinese title when available for zh locales and

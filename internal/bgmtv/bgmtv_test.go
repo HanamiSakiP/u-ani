@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/HanamiSakiP/u-ani/internal/config"
 )
 
 func TestPlatformUnmarshalAcceptsStringAndObject(t *testing.T) {
@@ -161,6 +164,38 @@ func TestOfficialAPISelection(t *testing.T) {
 	}
 	if got := calendarAPIURL(); got != "http://127.0.0.1:8080/calendar" {
 		t.Errorf("custom calendarAPIURL = %q", got)
+	}
+}
+
+func TestSubjectAiringCompletionFromInfobox(t *testing.T) {
+	subject := &Subject{
+		Date: "2011-07-08",
+		Eps:  12,
+		Info: `{{Infobox animanga/TVAnime
+|话数= 12
+|播放结束= 2011-09-23
+}}`,
+	}
+	now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.Local)
+	if got := SubjectEpisodeTotal(subject); got != 12 {
+		t.Fatalf("SubjectEpisodeTotal() = %d, want 12", got)
+	}
+	if got := SubjectEndDate(subject); got != "2011-09-23" {
+		t.Fatalf("SubjectEndDate() = %q", got)
+	}
+	if !SubjectCompleted(subject, now) {
+		t.Fatal("SubjectCompleted() = false, want true")
+	}
+	if got := SubjectAiredEpisodes(subject, now); got != 12 {
+		t.Fatalf("SubjectAiredEpisodes() = %d, want 12", got)
+	}
+
+	ongoing := &Subject{Date: "2026-11-20", Eps: 12}
+	if SubjectCompleted(ongoing, now) {
+		t.Fatal("ongoing subject was marked completed")
+	}
+	if got := SubjectAiredEpisodes(ongoing, now); got != 4 {
+		t.Fatalf("ongoing aired = %d, want 4", got)
 	}
 }
 
@@ -707,5 +742,32 @@ func TestSearchSubjectsFilteredBuildsRequest(t *testing.T) {
 	}
 	if len(gotBody.Filter.AirWeekday) != 2 || gotBody.Filter.AirWeekday[0] != 1 || gotBody.Filter.AirWeekday[1] != 6 {
 		t.Fatalf("air_weekday = %#v", gotBody.Filter.AirWeekday)
+	}
+}
+
+func TestRecommendAPIURLsTagUsesMirrorPagination(t *testing.T) {
+	oldBase := APIBase
+	oldKazumi := config.Cfg.Kazumi
+	APIBase = "https://api.bgm.tv"
+	config.Cfg.Kazumi.BangumiAcceleration = "direct"
+	defer func() {
+		APIBase = oldBase
+		config.Cfg.Kazumi = oldKazumi
+	}()
+
+	urls := recommendAPIURLs(24, 48, "日常")
+	if len(urls) != 1 {
+		t.Fatalf("urls = %#v", urls)
+	}
+	parsed, err := url.Parse(urls[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Host != "api.kazumi.fyi" || parsed.Path != "/kazumi/v1/popular/subjects" {
+		t.Fatalf("tag endpoint = %s", parsed.String())
+	}
+	query := parsed.Query()
+	if query.Get("tag") != "日常" || query.Get("limit") != "24" || query.Get("offset") != "48" {
+		t.Fatalf("tag query = %v", query)
 	}
 }

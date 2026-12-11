@@ -625,10 +625,66 @@ func episodeCommentItem(item bgmtv.Comment) map[string]any {
 	}
 }
 
+// applySubjectAiringPayload adds the derived airing fields to a cached or
+// freshly fetched subject payload. Cached overviews written by older versions
+// may only contain eps/date/info, so the same completion rules are applied
+// here instead of relying on the WebUI to guess.
+func applySubjectAiringPayload(payload map[string]any) map[string]any {
+	if payload == nil {
+		return payload
+	}
+	info, _ := payload["info"].(string)
+	total := intValue(payload["total_episodes"])
+	if total <= 0 {
+		total = intValue(payload["eps"])
+	}
+	if total <= 0 {
+		total = bgmtv.InfoEpisodeTotal(info)
+	}
+	airDate, _ := payload["date"].(string)
+	endDate, _ := payload["end_date"].(string)
+	if strings.TrimSpace(endDate) == "" {
+		endDate = bgmtv.InfoEndDate(info)
+	}
+	meta := itemMeta{subjectID: intValue(payload["id"])}
+	for _, key := range []string{"name", "name_cn"} {
+		if value, _ := payload[key].(string); value != "" {
+			meta.names = append(meta.names, value)
+		}
+	}
+	switch values := payload["aliases"].(type) {
+	case []any:
+		for _, value := range values {
+			if text, _ := value.(string); text != "" {
+				meta.names = append(meta.names, text)
+			}
+		}
+	case []string:
+		meta.names = append(meta.names, values...)
+	}
+	inTimeline := false
+	if _, ok := loadCalendarTimelineLookup().itemFor(meta); ok {
+		inTimeline = true
+	}
+	var completed *bool
+	if value, ok := payload["completed"].(bool); ok {
+		completed = &value
+	}
+	aired, done := resolveAiringProgress(total, airDate, endDate, intValue(payload["aired_episodes"]), completed, time.Now(), inTimeline)
+	payload["total_episodes"] = total
+	payload["air_date"] = strings.TrimSpace(airDate)
+	payload["end_date"] = strings.TrimSpace(endDate)
+	payload["aired_episodes"] = aired
+	payload["completed"] = done
+	payload["airing"] = inTimeline
+	return payload
+}
+
 func enrichSubjectPayload(subjectID int, payload map[string]any) map[string]any {
 	if payload == nil {
 		payload = map[string]any{}
 	}
+	payload = applySubjectAiringPayload(payload)
 	if err := ensureDB(); err != nil {
 		return payload
 	}
@@ -704,6 +760,12 @@ func enrichSubjectPayload(subjectID int, payload map[string]any) map[string]any 
 	}
 	if value, cached, _ := controllers.GetBangumiCollection(subjectID); cached && value > 0 {
 		payload["collection_type"] = value
+		if value == 2 {
+			// 看过 means finished even when the cached overview has no end date
+			// or episode total to prove it.
+			payload["completed"] = true
+			payload["airing"] = false
+		}
 	} else {
 		// Likewise, cached subject payloads may still contain an old
 		// collection_type after the user unsubscribed.
@@ -913,12 +975,21 @@ func adminBangumiCollection(w http.ResponseWriter, r *http.Request) {
 		Name        string   `json:"name"`
 		Cover       string   `json:"cover"`
 		UpdateDay   string   `json:"update_day"`
+		AirDate     string   `json:"air_date"`
 		DisplayName string   `json:"display_name"`
 		Aliases     []string `json:"aliases"`
 	}
 	if err := decodeBody(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	// New subscriptions from a detail page often only know the air date. Use it
+	// to fill a missing weekday so the entry lands in 放送日历 immediately.
+	switch strings.ToLower(strings.TrimSpace(body.UpdateDay)) {
+	case "", "unknown", "未知", "none", "null":
+		if day := bgmtv.WeekdayForDate(body.AirDate); day != "" {
+			body.UpdateDay = day
+		}
 	}
 	// New subscriptions default to 在看 (watching), matching the 追番 list.
 	if body.Type == 0 {

@@ -28,7 +28,7 @@ func adminKazumiSearch(w http.ResponseWriter, r *http.Request) {
 		writeKazumiError(w, err)
 		return
 	}
-	results, err := kazumi.Search(rule, body.Keyword)
+	results, err := searchRuleShared(rule, body.Keyword)
 	if err != nil {
 		writeKazumiError(w, err)
 		return

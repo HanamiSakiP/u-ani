@@ -122,6 +122,11 @@ var ErrCaptchaRequired = fmt.Errorf("source requires a captcha challenge; comple
 
 const defaultRuleUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
+// ruleRequestTimeout mirrors Kazumi's plugin client connect/receive timeout
+// (12s). Keeping it shorter than the old 30s makes a broken rule fail fast so
+// the source list does not stall behind one slow site.
+const ruleRequestTimeout = 12 * time.Second
+
 var mediaURLPattern = regexp.MustCompile(`(?i)(https?:)?//[^\s"'<>\\]+?\.(?:m3u8|mp4|flv)(?:\?[^\s"'<>\\]*)?`)
 
 // ParseRule decodes and normalizes a rule JSON document.
@@ -604,7 +609,7 @@ func searchXPath(rule *Rule, keyword string) ([]SearchItem, error) {
 	if strings.TrimSpace(rawURL) == "" {
 		return nil, fmt.Errorf("rule %s has no searchURL", rule.Name)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), ruleRequestTimeout)
 	defer cancel()
 	headers := ruleHeaders(rule)
 	method := http.MethodGet
@@ -646,7 +651,7 @@ func searchXPath(rule *Rule, keyword string) ([]SearchItem, error) {
 
 func chaptersXPath(rule *Rule, source string) ([]Road, error) {
 	rawURL := normalizeURL(rule.BaseURL, source)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), ruleRequestTimeout)
 	defer cancel()
 	raw, err := fetchRulePage(ctx, rule, http.MethodGet, rawURL, nil, ruleHeaders(rule))
 	if err != nil {
@@ -922,7 +927,7 @@ func buildAPIRequest(config APIRequestConfig, variables map[string]any) (prepare
 }
 
 func executeRuleRequest(rule *Rule, request preparedRequest) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), ruleRequestTimeout)
 	defer cancel()
 	headers := ruleHeaders(rule)
 	for key, value := range request.headers {

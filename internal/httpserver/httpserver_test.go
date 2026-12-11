@@ -32,6 +32,7 @@ func setupHTTPTest(t *testing.T) string {
 		_ = db.Conn.Close()
 		db.Conn = nil
 	}
+	resetKazumiBrowseCacheMemory()
 	dir := t.TempDir()
 	config.Cfg = config.Config{
 		DataSource:       config.SourceBangumiMoe,
@@ -433,6 +434,29 @@ func TestEnrichSubjectPayloadClearsStaleCollection(t *testing.T) {
 	}
 	if value, err := db.Conn.GetBangumiCollection(101); err != nil || value != 0 {
 		t.Fatalf("collection cache = %d, %v; want tombstone 0", value, err)
+	}
+}
+
+func TestEnrichSubjectPayloadMarksWatchedCollectionCompleted(t *testing.T) {
+	setupHTTPTest(t)
+	seedBangumi(t, "Test Anime", 0)
+	if err := db.Conn.SaveBangumiLink("Test Anime", 715); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveBangumiCollection(715, 2); err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{
+		"id":   715,
+		"name": "Test Anime",
+		"info": "2026年冬 / Staff",
+	}
+	got := enrichSubjectPayload(715, payload)
+	if got["completed"] != true {
+		t.Fatalf("completed = %#v, want true for a 看过 collection", got["completed"])
+	}
+	if got["airing"] != false {
+		t.Fatalf("airing = %#v, want false for a 看过 collection", got["airing"])
 	}
 }
 
@@ -1360,6 +1384,623 @@ func TestCalendarExcludesUnsubscribed(t *testing.T) {
 	mon, _ = calendar["mon"].([]any)
 	if len(mon) != 0 {
 		t.Fatalf("unsubscribed bangumi still in calendar: %#v", calendar["mon"])
+	}
+}
+
+func TestCalendarRepairsUnknownUpdateDayFromCachedSubject(t *testing.T) {
+	setupHTTPTest(t)
+	// The stored update_day is the old "Unknown" placeholder, which used to put
+	// the subscription in a bucket the 放送日历 page never renders.
+	if err := db.Conn.SaveBangumi(model.WebsiteBangumi{
+		ID:        "ongoing",
+		Name:      "Ongoing Show",
+		UpdateDay: "Unknown",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveFollowed(&db.Followed{
+		BangumiName: "Ongoing Show",
+		Episodes:    map[int]bool{10: true},
+		Status:      db.FollowedStatusFollowed,
+		UpdatedTime: time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveBangumiLink("Ongoing Show", 777); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	monday := now.AddDate(0, 0, -((int(now.Weekday()) + 6) % 7))
+	overview, err := json.Marshal(map[string]any{"date": monday.Format("2006-01-02"), "eps": 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveBangumiCache(&db.BangumiCache{SubjectID: 777, Overview: string(overview)}); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+	resp := request(t, server, http.MethodGet, "/api/calendar", nil, "")
+	calendar := decodeJSON(t, resp)
+	mon, _ := calendar["mon"].([]any)
+	if len(mon) != 1 {
+		t.Fatalf("ongoing subscription missing from calendar: %#v", calendar)
+	}
+	entry, _ := mon[0].(map[string]any)
+	if entry["name"] != "Ongoing Show" || entry["update_day"] != "Mon" {
+		t.Fatalf("calendar entry = %#v", entry)
+	}
+	if _, leaked := calendar["unknown"]; leaked {
+		t.Fatalf("calendar leaked an unknown bucket: %#v", calendar["unknown"])
+	}
+	bangumi, err := db.Conn.GetBangumiByName("Ongoing Show")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bangumi.UpdateDay != "Mon" {
+		t.Fatalf("stored update day = %q, want Mon", bangumi.UpdateDay)
+	}
+}
+
+func TestCalendarUsesTimelineCurrentSeasonWeekday(t *testing.T) {
+	setupHTTPTest(t)
+	if err := db.Conn.SaveBangumi(model.WebsiteBangumi{
+		ID:        "timeline-followed",
+		Name:      "Timeline Followed",
+		UpdateDay: "Unknown",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The source dropped the row, but the current-season timeline still lists
+	// it, so the show is still airing and must stay in 放送日历.
+	if _, err := db.Conn.Exec("UPDATE bangumi SET status = ? WHERE name = ?", db.BangumiStatusEnd, "Timeline Followed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveFollowed(&db.Followed{
+		BangumiName: "Timeline Followed",
+		Status:      db.FollowedStatusFollowed,
+		UpdatedTime: time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveBangumiLink("Timeline Followed", 303); err != nil {
+		t.Fatal(err)
+	}
+
+	tueDay := bgmtv.CalendarDay{Items: []bgmtv.CalendarItem{{
+		ID: 404, Name: "Unfollowed", NameCN: "未订阅",
+	}}}
+	tueDay.Weekday.En = "Tue"
+	thuDay := bgmtv.CalendarDay{Items: []bgmtv.CalendarItem{{
+		ID: 303, Name: "Timeline Followed", NameCN: "时间表追番",
+	}}}
+	thuDay.Weekday.En = "Thu"
+	timelineMu.Lock()
+	timelineCache = []bgmtv.CalendarDay{tueDay, thuDay}
+	timelineAt = time.Now()
+	timelineMu.Unlock()
+	defer resetKazumiBrowseCacheMemory()
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+	resp := request(t, server, http.MethodGet, "/api/calendar", nil, "")
+	calendar := decodeJSON(t, resp)
+
+	thuItems, _ := calendar["thu"].([]any)
+	if len(thuItems) != 1 {
+		t.Fatalf("calendar thu = %#v", calendar["thu"])
+	}
+	entry, _ := thuItems[0].(map[string]any)
+	if entry["name"] != "Timeline Followed" || entry["update_day"] != "Thu" {
+		t.Fatalf("calendar entry = %#v", entry)
+	}
+	// Only subscriptions belong in 放送日历; the timeline entry 404 must not leak.
+	if tueItems, _ := calendar["tue"].([]any); len(tueItems) != 0 {
+		t.Fatalf("unsubscribed timeline entry leaked into calendar: %#v", calendar["tue"])
+	}
+	// The timetable itself must stay untouched: it still contains the two
+	// original entries and nothing was merged into it.
+	timelineMu.Lock()
+	cached := timelineCache
+	timelineMu.Unlock()
+	total := 0
+	for _, day := range cached {
+		total += len(day.Items)
+	}
+	if total != 2 {
+		t.Fatalf("timeline cache was modified: %d items", total)
+	}
+}
+
+func TestSubjectTotalEpisodesFallsBackToInfobox(t *testing.T) {
+	if got := subjectTotalEpisodes(12, "", nil); got != 12 {
+		t.Fatalf("explicit eps = %d, want 12", got)
+	}
+	fields := []cachedInfoField{{Key: "话数", Value: "24"}}
+	if got := subjectTotalEpisodes(0, "", fields); got != 24 {
+		t.Fatalf("infobox fields eps = %d, want 24", got)
+	}
+	if got := subjectTotalEpisodes(0, "|话数=13\n", nil); got != 13 {
+		t.Fatalf("infobox text eps = %d, want 13", got)
+	}
+	if got := subjectTotalEpisodes(0, "|导演=Someone\n", nil); got != 0 {
+		t.Fatalf("unrelated infobox eps = %d, want 0", got)
+	}
+}
+
+func TestIndexExposesTotalEpisodesForOngoingCard(t *testing.T) {
+	setupHTTPTest(t)
+	if err := db.Conn.SaveBangumi(model.WebsiteBangumi{
+		ID:        "ongoing",
+		Name:      "Ongoing Show",
+		UpdateDay: "Mon",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveFollowed(&db.Followed{
+		BangumiName: "Ongoing Show",
+		Episodes:    map[int]bool{10: true},
+		Status:      db.FollowedStatusFollowed,
+		UpdatedTime: time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveBangumiLink("Ongoing Show", 777); err != nil {
+		t.Fatal(err)
+	}
+	overview, err := json.Marshal(map[string]any{"date": "2026-01-05", "eps": 0, "info": "|话数=12\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveBangumiCache(&db.BangumiCache{SubjectID: 777, Overview: string(overview)}); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+	resp := request(t, server, http.MethodGet, "/api/index/index?refresh=1", nil, "")
+	index := decodeJSON(t, resp)
+	data, _ := index["data"].([]any)
+	if len(data) != 1 {
+		t.Fatalf("index data = %#v", index["data"])
+	}
+	item, _ := data[0].(map[string]any)
+	if item["total_episodes"] != float64(12) || item["air_date"] != "2026-01-05" {
+		t.Fatalf("index item metadata = %#v", item)
+	}
+}
+
+func TestCalendarExcludesCompletedFollowedShow(t *testing.T) {
+	setupHTTPTest(t)
+	if err := db.Conn.SaveBangumi(model.WebsiteBangumi{
+		ID:        "ended-but-followed",
+		Name:      "Ended But Followed",
+		UpdateDay: "Fri",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveFollowed(&db.Followed{
+		BangumiName: "Ended But Followed",
+		Episodes:    map[int]bool{1: true},
+		Status:      db.FollowedStatusFollowed,
+		UpdatedTime: time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveBangumiLink("Ended But Followed", 909); err != nil {
+		t.Fatal(err)
+	}
+	overview, err := json.Marshal(map[string]any{
+		"date": "2011-07-08", "eps": 12,
+		"info": "|话数= 12\n|播放结束= 2011-09-23\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveBangumiCache(&db.BangumiCache{SubjectID: 909, Overview: string(overview)}); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+	resp := request(t, server, http.MethodGet, "/api/calendar", nil, "")
+	calendar := decodeJSON(t, resp)
+	for _, day := range []string{"mon", "tue", "wed", "thu", "fri", "sat", "sun"} {
+		items, _ := calendar[day].([]any)
+		for _, raw := range items {
+			item, _ := raw.(map[string]any)
+			if item["name"] == "Ended But Followed" {
+				t.Fatalf("completed show leaked into 放送日历: %#v", calendar)
+			}
+		}
+	}
+
+	// It stays in 追番 (the row is still marked updating) but must be reported
+	// as completed so the detail page can show 已完结.
+	resp = request(t, server, http.MethodGet, "/api/index/index?refresh=1", nil, "")
+	index := decodeJSON(t, resp)
+	data, _ := index["data"].([]any)
+	if len(data) != 1 {
+		t.Fatalf("index data = %#v", index["data"])
+	}
+	item, _ := data[0].(map[string]any)
+	if item["completed"] != true {
+		t.Fatalf("completed = %#v, want true", item["completed"])
+	}
+}
+
+func TestRecentUpdateTimeUsesLastAiredEpisode(t *testing.T) {
+	meta := itemMeta{airDate: "2026-11-20", airedEpisodes: 4, totalEpisodes: 12, inTimeline: true}
+	lastAired := time.Date(2026, 12, 11, 0, 0, 0, 0, time.Local).Unix()
+	if got := recentUpdateTime(0, meta); got != lastAired {
+		t.Fatalf("recentUpdateTime() = %d, want %d", got, lastAired)
+	}
+	// Current-season shows sort by the latest broadcast episode even when the
+	// local row was touched more recently by a sync.
+	if got := recentUpdateTime(lastAired+3600, meta); got != lastAired {
+		t.Fatalf("recentUpdateTime() = %d, want latest aired episode", got)
+	}
+	// Outside the current timeline a newer local update still wins.
+	meta.inTimeline = false
+	if got := recentUpdateTime(lastAired+3600, meta); got != lastAired+3600 {
+		t.Fatalf("recentUpdateTime() = %d, want local update time", got)
+	}
+}
+
+func TestRecentUpdateTimeUsesEndDateForCompletedShow(t *testing.T) {
+	meta := itemMeta{completed: true, totalEpisodes: 12, endDate: "2026-12-01"}
+	end := time.Date(2026, 12, 1, 0, 0, 0, 0, time.Local).Unix()
+	// The end date already is the last episode's air date. A recent local update
+	// must not lift a finished show above still-airing ones.
+	if got := recentUpdateTime(end+86400, meta); got != end {
+		t.Fatalf("recentUpdateTime() = %d, want %d", got, end)
+	}
+	// Without an end date, estimate the final episode from the first air date.
+	meta = itemMeta{completed: true, totalEpisodes: 12, airDate: "2026-01-05"}
+	want := time.Date(2026, 3, 23, 0, 0, 0, 0, time.Local).Unix()
+	if got := recentUpdateTime(0, meta); got != want {
+		t.Fatalf("recentUpdateTime() = %d, want %d", got, want)
+	}
+}
+
+func TestIndexSortsRecentUpdatesByLastAiredEpisode(t *testing.T) {
+	setupHTTPTest(t)
+	seed := func(name string, subjectID int, date string) {
+		t.Helper()
+		if err := db.Conn.SaveBangumi(model.WebsiteBangumi{ID: name, Name: name, UpdateDay: "Fri"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Conn.SaveFollowed(&db.Followed{
+			BangumiName: name, Episodes: map[int]bool{1: true},
+			Status: db.FollowedStatusFollowed,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Conn.SaveBangumiLink(name, subjectID); err != nil {
+			t.Fatal(err)
+		}
+		overview, err := json.Marshal(map[string]any{"date": date, "eps": 12})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Conn.SaveBangumiCache(&db.BangumiCache{SubjectID: int64(subjectID), Overview: string(overview)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("Old Show", 701, "2011-07-08")
+	seed("Recent Show", 702, time.Now().AddDate(0, 0, -21).Format("2006-01-02"))
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+	resp := request(t, server, http.MethodGet, "/api/index/index?refresh=1", nil, "")
+	index := decodeJSON(t, resp)
+	data, _ := index["data"].([]any)
+	if len(data) != 2 {
+		t.Fatalf("index data = %#v", index["data"])
+	}
+	first, _ := data[0].(map[string]any)
+	if first["bangumi_name"] != "Recent Show" {
+		t.Fatalf("recent sort first item = %#v, want Recent Show", first)
+	}
+}
+
+func TestIndexSortsCompletedShowsAfterRecentAiring(t *testing.T) {
+	setupHTTPTest(t)
+	seed := func(name string, subjectID int, overview map[string]any, updated int64) {
+		t.Helper()
+		if err := db.Conn.SaveBangumi(model.WebsiteBangumi{ID: name, Name: name, UpdateDay: "Fri"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Conn.SaveFollowed(&db.Followed{
+			BangumiName: name, Episodes: map[int]bool{1: true},
+			Status: db.FollowedStatusFollowed, UpdatedTime: updated,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Conn.SaveBangumiLink(name, subjectID); err != nil {
+			t.Fatal(err)
+		}
+		payload, err := json.Marshal(overview)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Conn.SaveBangumiCache(&db.BangumiCache{SubjectID: int64(subjectID), Overview: string(payload)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("Airing Show", 711, map[string]any{
+		"date": time.Now().AddDate(0, 0, -21).Format("2006-01-02"), "eps": 12,
+	}, 0)
+	// The end date is already the final air date, so adding the episode offset
+	// again used to place this finished show weeks in the future and ahead of
+	// the still-airing show.
+	seed("Finished Show", 712, map[string]any{
+		"date": time.Now().AddDate(0, 0, -120).Format("2006-01-02"), "eps": 12,
+		"end_date": time.Now().AddDate(0, 0, -30).Format("2006-01-02"),
+	}, time.Now().Unix())
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+	resp := request(t, server, http.MethodGet, "/api/index/index?refresh=1", nil, "")
+	index := decodeJSON(t, resp)
+	data, _ := index["data"].([]any)
+	if len(data) != 2 {
+		t.Fatalf("index data = %#v", index["data"])
+	}
+	first, _ := data[0].(map[string]any)
+	if first["bangumi_name"] != "Airing Show" {
+		t.Fatalf("recent sort first item = %#v, want Airing Show", first)
+	}
+}
+
+func TestIndexMarksWatchedCollectionAsCompleted(t *testing.T) {
+	setupHTTPTest(t)
+	if err := db.Conn.SaveBangumi(model.WebsiteBangumi{
+		ID:        "watched-collection",
+		Name:      "Watched Collection",
+		UpdateDay: "Thu",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveFollowed(&db.Followed{
+		BangumiName: "Watched Collection",
+		Episodes:    map[int]bool{},
+		Status:      db.FollowedStatusFollowed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveBangumiLink("Watched Collection", 714); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveBangumiCollection(714, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+	resp := request(t, server, http.MethodGet, "/api/index/index?refresh=1", nil, "")
+	index := decodeJSON(t, resp)
+	data, _ := index["data"].([]any)
+	if len(data) != 1 {
+		t.Fatalf("index data = %#v", index["data"])
+	}
+	item, _ := data[0].(map[string]any)
+	if item["completed"] != true {
+		t.Fatalf("completed = %#v, want true for a 看过 collection", item["completed"])
+	}
+	if item["collection_type"] != float64(2) {
+		t.Fatalf("collection_type = %#v, want 2", item["collection_type"])
+	}
+}
+
+func TestIndexMarksCompletedShowFromBroadcastEndDate(t *testing.T) {
+	setupHTTPTest(t)
+	if err := db.Conn.SaveBangumi(model.WebsiteBangumi{
+		ID:        "ended",
+		Name:      "Ended Show",
+		UpdateDay: "Fri",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveFollowed(&db.Followed{
+		BangumiName: "Ended Show",
+		Episodes:    map[int]bool{1: true},
+		Status:      db.FollowedStatusFollowed,
+		UpdatedTime: time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveBangumiLink("Ended Show", 888); err != nil {
+		t.Fatal(err)
+	}
+	overview, err := json.Marshal(map[string]any{
+		"date": "2011-07-08", "eps": 12,
+		"info": "{{Infobox animanga/TVAnime\n|话数= 12\n|播放结束= 2011-09-23\n}}",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveBangumiCache(&db.BangumiCache{SubjectID: 888, Overview: string(overview)}); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+	resp := request(t, server, http.MethodGet, "/api/index/index?refresh=1", nil, "")
+	index := decodeJSON(t, resp)
+	data, _ := index["data"].([]any)
+	if len(data) != 1 {
+		t.Fatalf("index data = %#v", index["data"])
+	}
+	item, _ := data[0].(map[string]any)
+	if item["completed"] != true {
+		t.Fatalf("completed = %#v, want true", item["completed"])
+	}
+	if item["total_episodes"] != float64(12) || item["aired_episodes"] != float64(12) {
+		t.Fatalf("airing metadata = %#v", item)
+	}
+}
+
+func TestIndexDerivesAiringTotalFromTimelineWithoutSubjectCache(t *testing.T) {
+	setupHTTPTest(t)
+	if err := db.Conn.SaveBangumi(model.WebsiteBangumi{
+		ID:        "timeline-only",
+		Name:      "Timeline Only",
+		UpdateDay: "Unknown",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveFollowed(&db.Followed{
+		BangumiName: "Timeline Only",
+		Episodes:    map[int]bool{3: true},
+		Status:      db.FollowedStatusFollowed,
+		UpdatedTime: time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveBangumiLink("Timeline Only", 606); err != nil {
+		t.Fatal(err)
+	}
+	// The date estimate alone would say all 12 episodes should have aired, but
+	// the current-season timeline still lists it (for example a mid-season
+	// break), so it must keep showing 更新中.
+	day := bgmtv.CalendarDay{Items: []bgmtv.CalendarItem{{
+		ID: 606, Name: "Timeline Only", Eps: 12,
+		Date: time.Now().AddDate(0, 0, -100).Format("2006-01-02"),
+	}}}
+	day.Weekday.En = "Thu"
+	timelineMu.Lock()
+	timelineCache = []bgmtv.CalendarDay{day}
+	timelineAt = time.Now()
+	timelineMu.Unlock()
+	defer resetKazumiBrowseCacheMemory()
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+	resp := request(t, server, http.MethodGet, "/api/index/index?refresh=1", nil, "")
+	index := decodeJSON(t, resp)
+	data, _ := index["data"].([]any)
+	if len(data) != 1 {
+		t.Fatalf("index data = %#v", index["data"])
+	}
+	item, _ := data[0].(map[string]any)
+	if item["total_episodes"] != float64(12) {
+		t.Fatalf("total_episodes = %#v, want 12", item["total_episodes"])
+	}
+	if item["completed"] != false {
+		t.Fatalf("completed = %#v, want false", item["completed"])
+	}
+	if item["airing"] != true {
+		t.Fatalf("airing = %#v, want true for a current-season timeline entry", item["airing"])
+	}
+	if item["update_day"] != "Thu" {
+		t.Fatalf("update_day = %#v, want Thu from the current-season timeline", item["update_day"])
+	}
+}
+
+func TestIndexDerivesAiringProgressFromTimelineInfo(t *testing.T) {
+	setupHTTPTest(t)
+	if err := db.Conn.SaveBangumi(model.WebsiteBangumi{
+		ID:        "timeline-info-only",
+		Name:      "Timeline Info Only",
+		UpdateDay: "Thu",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveFollowed(&db.Followed{
+		BangumiName: "Timeline Info Only",
+		Episodes:    map[int]bool{1: true},
+		Status:      db.FollowedStatusFollowed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Conn.SaveBangumiLink("Timeline Info Only", 608); err != nil {
+		t.Fatal(err)
+	}
+	// Calendar entries carry the total and first broadcast date in the summary
+	// text instead of the eps/date fields. Both are needed for the 更新中
+	// progress badge.
+	day := bgmtv.CalendarDay{Items: []bgmtv.CalendarItem{{
+		ID: 608, Name: "Timeline Info Only",
+		Info: fmt.Sprintf("12话 / %s / Staff", time.Now().AddDate(0, 0, -14).Format("2006-01-02")),
+	}}}
+	day.Weekday.En = "Thu"
+	timelineMu.Lock()
+	timelineCache = []bgmtv.CalendarDay{day}
+	timelineAt = time.Now()
+	timelineMu.Unlock()
+	defer resetKazumiBrowseCacheMemory()
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+	resp := request(t, server, http.MethodGet, "/api/index/index?refresh=1", nil, "")
+	index := decodeJSON(t, resp)
+	data, _ := index["data"].([]any)
+	if len(data) != 1 {
+		t.Fatalf("index data = %#v", index["data"])
+	}
+	item, _ := data[0].(map[string]any)
+	if item["total_episodes"] != float64(12) {
+		t.Fatalf("total_episodes = %#v, want 12", item["total_episodes"])
+	}
+	if item["air_date"] == "" {
+		t.Fatalf("air_date = %#v, want parsed from timeline info", item["air_date"])
+	}
+	if item["aired_episodes"] == float64(0) {
+		t.Fatalf("aired_episodes = %#v, want estimated progress", item["aired_episodes"])
+	}
+	if item["completed"] != false || item["airing"] != true {
+		t.Fatalf("airing metadata = %#v", item)
+	}
+}
+
+func TestIndexKeepsAiringShowAboveFinishedShowWithoutDate(t *testing.T) {
+	setupHTTPTest(t)
+	seed := func(name string, subjectID int, overview map[string]any, updated int64) {
+		t.Helper()
+		if err := db.Conn.SaveBangumi(model.WebsiteBangumi{ID: name, Name: name, UpdateDay: "Fri"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Conn.SaveFollowed(&db.Followed{
+			BangumiName: name, Episodes: map[int]bool{1: true},
+			Status: db.FollowedStatusFollowed, UpdatedTime: updated,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if overview == nil {
+			return
+		}
+		if err := db.Conn.SaveBangumiLink(name, subjectID); err != nil {
+			t.Fatal(err)
+		}
+		payload, err := json.Marshal(overview)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Conn.SaveBangumiCache(&db.BangumiCache{SubjectID: int64(subjectID), Overview: string(payload)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// No cached air date at all: its recent_time stays 0. It must still stay
+	// above a finished show whose end date is recent.
+	seed("Unknown Airing Show", 0, nil, 0)
+	seed("Finished Today", 713, map[string]any{
+		"date": time.Now().AddDate(0, 0, -90).Format("2006-01-02"), "eps": 12,
+		"end_date": time.Now().Format("2006-01-02"),
+	}, time.Now().Unix())
+
+	server := httptest.NewServer(Handler())
+	defer server.Close()
+	resp := request(t, server, http.MethodGet, "/api/index/index?refresh=1", nil, "")
+	index := decodeJSON(t, resp)
+	data, _ := index["data"].([]any)
+	if len(data) != 2 {
+		t.Fatalf("index data = %#v", index["data"])
+	}
+	first, _ := data[0].(map[string]any)
+	if first["bangumi_name"] != "Unknown Airing Show" {
+		t.Fatalf("recent sort first item = %#v, want Unknown Airing Show", first)
 	}
 }
 

@@ -83,7 +83,7 @@ func CacheFollowedBangumi(refresh bool) (BangumiCacheSummary, error) {
 		}
 		if !refresh {
 			if cache, err := db.Conn.GetBangumiCache(int64(subjectID)); err == nil &&
-				cache.Overview != "" && cache.Characters != "" && cache.Staff != "" && cache.Relations != "" && cacheCommentsUsable(cache.Comments) &&
+				cache.Overview != "" && cachedSubjectPayloadCurrent(cache) && cache.Characters != "" && cache.Staff != "" && cache.Relations != "" && cacheCommentsUsable(cache.Comments) &&
 				!cacheHasRemoteImages(cache) {
 				summary.Skipped++
 				continue
@@ -137,13 +137,26 @@ func cacheOneFollowedSubject(name string, subjectID int, commentsAvailable *atom
 		return false
 	}
 	_ = db.Conn.SaveBangumiLink(name, subjectID)
+	// Repair placeholder/incorrect weekdays while refreshing the cache so the
+	// subscription can be placed on the correct day in 放送日历.
+	if bangumi, err := db.Conn.GetBangumiByName(name); err == nil && !usableUpdateDay(bangumi.UpdateDay) {
+		day := bgmtv.WeekdayForDate(subject.Date)
+		if day == "" {
+			day = bgmtv.WeekdayForSubject(subject.ID)
+		}
+		if day != "" {
+			_ = db.Conn.SetBangumiUpdateDay(name, day)
+		}
+	}
 	cache := &db.BangumiCache{SubjectID: int64(subjectID)}
 	if existing, err := db.Conn.GetBangumiCache(int64(subjectID)); err == nil && existing != nil {
 		*cache = *existing
 	}
 	// Only the subject cover is downloaded; every other image is reused
 	// locally when already present, otherwise left as a remote URL.
-	if data, err := json.Marshal(cacheImages(cachedSubjectPayload(subject))); err == nil {
+	overview := cachedSubjectPayload(subject)
+	applyEpisodeAiring(overview, subject)
+	if data, err := json.Marshal(cacheImages(overview)); err == nil {
 		cache.Overview = string(data)
 	}
 	if items, err := bgmtv.FetchCharacters(subjectID); err == nil {
@@ -175,18 +188,135 @@ func cacheOneFollowedSubject(name string, subjectID int, commentsAvailable *atom
 	return db.Conn.SaveBangumiCache(cache) == nil
 }
 
+// cachedSubjectVersion is bumped when the cached overview payload gains fields
+// that existing rows are missing. A normal (non-forced) cache refresh re-saves
+// older rows so stale totals can no longer make "连载至" run past the real
+// episode count.
+const cachedSubjectVersion = 4
+
 func cachedSubjectPayload(subject *bgmtv.Subject) map[string]any {
 	cover := subject.CoverURL()
 	return map[string]any{
 		"id": subject.ID, "name": subject.Name, "name_cn": subject.NameCN,
 		"cover": cover, "date": subject.Date, "score": subject.Rating.Score,
-		"rank": subject.Rating.Rank, "total": subject.Rating.Total,
+		"rank": subject.Rating.Rank, "total": subject.Rating.Total, "eps": subject.Eps,
 		"meta_tags": subject.MetaTags, "aliases": subject.SearchNames(),
 		"url": subject.URL, "type": subject.Type, "summary": subject.Summary,
 		"tags": subject.Tags, "info": subject.Info,
 		"info_fields": bgmtv.ParseSubjectInfo(subject.Info),
-		"platform":    subject.Platform, "cache_version": 2,
+		"platform":    subject.Platform, "cache_version": cachedSubjectVersion,
+		"total_episodes": bgmtv.SubjectEpisodeTotal(subject),
+		"end_date":       bgmtv.SubjectEndDate(subject),
 	}
+}
+
+// SeedSubjectOverview stores a lightweight overview for a subscription created
+// from a Bangumi subject. The sync/add paths already have the subject object, so
+// the 追番 cover can show the total episode count and airing state immediately
+// instead of waiting for the user to open the detail popup.
+func SeedSubjectOverview(subject *bgmtv.Subject) {
+	if subject == nil || subject.ID <= 0 || db.Conn == nil {
+		return
+	}
+	cache, err := db.Conn.GetBangumiCache(int64(subject.ID))
+	if err != nil {
+		cache = &db.BangumiCache{SubjectID: int64(subject.ID)}
+	}
+	if cache == nil {
+		cache = &db.BangumiCache{SubjectID: int64(subject.ID)}
+	}
+	if cache.Overview != "" {
+		return
+	}
+	data, err := json.Marshal(cachedSubjectPayload(subject))
+	if err != nil {
+		return
+	}
+	cache.Overview = string(data)
+	_ = db.Conn.SaveBangumiCache(cache)
+}
+
+// applyEpisodeAiring confirms a suspected finished show against the real
+// episode list. The weekly date estimate can run past the planned total during
+// a mid-season break, so only fetch episodes when the estimate already says the
+// show should be complete. A known end date is already authoritative.
+func applyEpisodeAiring(payload map[string]any, subject *bgmtv.Subject) {
+	if payload == nil || subject == nil || bgmtv.SubjectEndDate(subject) != "" {
+		return
+	}
+	total := bgmtv.SubjectEpisodeTotal(subject)
+	if total <= 0 {
+		return
+	}
+	now := time.Now()
+	if bgmtv.SubjectAiredEpisodes(subject, now) < total {
+		return
+	}
+	episodes, err := bgmtv.FetchEpisodes(subject.ID)
+	if err != nil || len(episodes) == 0 {
+		return
+	}
+	aired, episodeTotal, ok := episodeAiringCounts(episodes, total, now)
+	if !ok {
+		return
+	}
+	payload["aired_episodes"] = aired
+	payload["total_episodes"] = episodeTotal
+	payload["completed"] = aired >= episodeTotal
+}
+
+// episodeAiringCounts counts main episodes and the highest episode number whose
+// air date has passed. The planned total is never reduced below the subject's
+// own total so a partial episode list cannot mark an ongoing show finished.
+func episodeAiringCounts(episodes []bgmtv.Episode, subjectTotal int, now time.Time) (int, int, bool) {
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	total := subjectTotal
+	aired := 0
+	found := false
+	for _, episode := range episodes {
+		if episode.Type != 0 {
+			continue
+		}
+		number := int(episode.Number())
+		if number <= 0 {
+			continue
+		}
+		found = true
+		if number > total {
+			total = number
+		}
+		airDate := strings.TrimSpace(episode.AirDate)
+		if airDate == "" {
+			continue
+		}
+		date, ok := bgmtv.ParseSubjectDate(airDate)
+		if !ok || date.After(today) {
+			continue
+		}
+		if number > aired {
+			aired = number
+		}
+	}
+	if !found || total <= 0 {
+		return 0, 0, false
+	}
+	if aired > total {
+		aired = total
+	}
+	return aired, total, true
+}
+
+func cachedSubjectPayloadCurrent(cache *db.BangumiCache) bool {
+	if cache == nil || cache.Overview == "" {
+		return false
+	}
+	var payload struct {
+		CacheVersion int `json:"cache_version"`
+	}
+	if json.Unmarshal([]byte(cache.Overview), &payload) != nil {
+		return false
+	}
+	return payload.CacheVersion >= cachedSubjectVersion
 }
 
 func cachedCharacterPayload(items []bgmtv.Character) []map[string]any {
